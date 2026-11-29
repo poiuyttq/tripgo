@@ -2,27 +2,89 @@ package httpserver
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/poiuyttq/tripgo/internal/repository"
-	"github.com/poiuyttq/tripgo/internal/service"
-	"github.com/poiuyttq/tripgo/internal/txmanager"
+
+	servicehttp "github.com/poiuyttq/tripgo/internal/http/service"
 )
 
-func NewRouter(pool *pgxpool.Pool) http.Handler {
+type Instrumentation struct {
+	Recover func(http.Handler) http.Handler
+	Tracing func(routeFor func(*http.Request) string, next http.Handler) http.Handler
+	Logging func(routeFor func(*http.Request) string, next http.Handler) http.Handler
+	Metrics func(routeFor func(*http.Request) string, next http.Handler) http.Handler
+}
+
+func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentation Instrumentation) http.Handler {
 	r := chi.NewRouter()
+	allowedMethods := make(map[string][]string)
+	addRoute := func(method, route string, handler http.Handler) {
+		allowedMethods[route] = append(allowedMethods[route], method)
+		r.Method(method, route, handler)
+	}
 
-	tripRepo := repository.NewTripRepository(pool)
-	tripHistoryRepo := repository.NewTripStatusHistoryRepository()
-	txMgr := txmanager.New(pool)
-	tripService := service.NewTripService(tripRepo, tripHistoryRepo, txMgr)
+	addRoute(http.MethodGet, "/health", http.HandlerFunc(servicehttp.HealthHandler))
+	addRoute(http.MethodGet, "/ready", ready)
+	addRoute(http.MethodPost, "/api/v1/trips", createTrip)
+	addRoute(http.MethodGet, "/api/v1/trips/{tripId}", getTrip)
+	addRoute(http.MethodPost, "/api/v1/trips/{tripId}/finish", finishTrip)
 
-	r.Get("/health", HealthHandler)
-	r.Get("/ready", ReadyHandler(pool))
-	r.Post("/api/v1/trips", CreateTripHandler(tripService))
-	r.Get("/api/v1/trips/{tripId}", GetTripHandler(tripService))
-	r.Post("/api/v1/trips/{tripId}/finish", FinishTripHandler(tripService))
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFoundHandler().ServeHTTP(w, r)
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		route := methodNotAllowedRoute(r.URL.Path, allowedMethods)
+		for _, method := range allowedMethods[route] {
+			w.Header().Add("Allow", method)
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		})
+		handler.ServeHTTP(w, r)
+	})
 
-	return r
+	routeFor := func(r *http.Request) string {
+		if route := methodNotAllowedRoute(r.URL.Path, allowedMethods); route != "method_not_allowed" {
+			return route
+		}
+		return "unmatched"
+	}
+	handler := instrumentation.Metrics(routeFor, r)
+	handler = instrumentation.Logging(routeFor, handler)
+	handler = instrumentation.Tracing(routeFor, handler)
+	handler = instrumentation.Recover(handler)
+	return handler
+}
+
+func methodNotAllowedRoute(path string, routes map[string][]string) string {
+	pathSegments := splitPath(path)
+	for route := range routes {
+		routeSegments := splitPath(route)
+		if len(pathSegments) != len(routeSegments) {
+			continue
+		}
+		matches := true
+		for index, routeSegment := range routeSegments {
+			if strings.HasPrefix(routeSegment, "{") && strings.HasSuffix(routeSegment, "}") {
+				continue
+			}
+			if routeSegment != pathSegments[index] {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return route
+		}
+	}
+	return "method_not_allowed"
+}
+
+func splitPath(path string) []string {
+	path = strings.Trim(path, "/")
+	if path == "" {
+		return nil
+	}
+	return strings.Split(path, "/")
 }
