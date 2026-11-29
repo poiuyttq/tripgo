@@ -2,6 +2,8 @@ package container
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/poiuyttq/tripgo/internal/config"
@@ -21,14 +23,22 @@ import (
 )
 
 type App struct {
-	handler http.Handler
-	close   func()
+	handler   http.Handler
+	closePool func()
+	telemetry *telemetry.Telemetry
 }
 
-func New(ctx context.Context, cfg config.Config, instrumentation *telemetry.Telemetry) (*App, error) {
-	pool, err := postgres.NewPool(ctx, cfg, instrumentation.PGXTracer())
+func New(ctx context.Context, cfg config.Config, version string) (*App, error) {
+	instrumentation, err := telemetry.New(ctx, cfg, version)
 	if err != nil {
 		return nil, err
+	}
+
+	pool, err := postgres.NewPool(ctx, cfg, instrumentation.PGXTracer())
+	if err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
+		defer cancel()
+		return nil, errors.Join(err, instrumentation.Shutdown(shutdownCtx))
 	}
 
 	tripRepo := repository.NewTripRepository(pool)
@@ -46,25 +56,30 @@ func New(ctx context.Context, cfg config.Config, instrumentation *telemetry.Tele
 		finishhandler.NewHandler(finishTrip, getTrip),
 		httpserver.Instrumentation{
 			Recover: httpmiddleware.Recover(instrumentation.Logger()),
-			Tracing: func(method, route string, next http.Handler) http.Handler {
-				return httpmiddleware.Tracing(instrumentation.TraceProvider(), instrumentation.Propagator(), method, route)(next)
+			Tracing: func(routeFor func(*http.Request) string, next http.Handler) http.Handler {
+				return httpmiddleware.Tracing(instrumentation.TraceProvider(), instrumentation.Propagator(), routeFor)(next)
 			},
-			Logging: func(method, route string, next http.Handler) http.Handler {
-				return httpmiddleware.Logging(instrumentation.Logger(), method, route)(next)
+			Logging: func(routeFor func(*http.Request) string, next http.Handler) http.Handler {
+				return httpmiddleware.Logging(instrumentation.Logger(), routeFor)(next)
 			},
-			Metrics: func(method, route string, next http.Handler) http.Handler {
-				return httpmiddleware.Metrics(instrumentation, method, route)(next)
+			Metrics: func(routeFor func(*http.Request) string, next http.Handler) http.Handler {
+				return httpmiddleware.Metrics(instrumentation, routeFor)(next)
 			},
 		},
 	)
 
-	return &App{handler: handler, close: pool.Close}, nil
+	return &App{handler: handler, closePool: pool.Close, telemetry: instrumentation}, nil
 }
 
 func (a *App) Handler() http.Handler {
 	return a.handler
 }
 
-func (a *App) Close() {
-	a.close()
+func (a *App) Logger() *slog.Logger {
+	return a.telemetry.Logger()
+}
+
+func (a *App) Close(ctx context.Context) error {
+	a.closePool()
+	return a.telemetry.Shutdown(ctx)
 }

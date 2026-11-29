@@ -1,10 +1,12 @@
 package get_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -60,7 +62,7 @@ func TestGetTripHandler(t *testing.T) {
 			}
 			if tt.wantStatus == http.StatusOK {
 				var body api.Trip
-				if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				if err := json.NewDecoder(bytes.NewReader(response.Body.Bytes())).Decode(&body); err != nil {
 					t.Fatalf("decode response: %v", err)
 				}
 				if body.Id != uuid.MustParse(wantTrip.ID) || body.Status != api.Active {
@@ -70,14 +72,18 @@ func TestGetTripHandler(t *testing.T) {
 			}
 
 			var problem api.Problem
-			if err := json.NewDecoder(response.Body).Decode(&problem); err != nil {
+			responseBody := response.Body.Bytes()
+			if err := json.NewDecoder(bytes.NewReader(responseBody)).Decode(&problem); err != nil {
 				t.Fatalf("decode problem response: %v", err)
 			}
 			if problem.Code != tt.wantCode {
 				t.Fatalf("problem code = %q, want %q", problem.Code, tt.wantCode)
 			}
-			if tt.err != nil && response.Body.String() != "" && problem.Detail != nil && *problem.Detail == tt.err.Error() {
-				t.Fatalf("problem response exposed repository error: %s", response.Body.String())
+			if tt.wantStatus == http.StatusBadRequest && problem.Type != "https://tripgo.example/problems/invalid-request" {
+				t.Fatalf("problem type = %q, want invalid-request type URI", problem.Type)
+			}
+			if tt.err != nil && strings.Contains(string(responseBody), tt.err.Error()) {
+				t.Fatalf("problem response exposed repository error: %s", responseBody)
 			}
 		})
 	}

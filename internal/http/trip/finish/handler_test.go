@@ -75,6 +75,9 @@ func TestFinishTripHandler(t *testing.T) {
 			if problem.Code != tt.wantCode {
 				t.Fatalf("problem code = %q, want %q", problem.Code, tt.wantCode)
 			}
+			if tt.wantStatus == http.StatusBadRequest && problem.Type != "https://tripgo.example/problems/invalid-request" {
+				t.Fatalf("problem type = %q, want invalid-request type URI", problem.Type)
+			}
 		})
 	}
 }

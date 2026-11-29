@@ -5,11 +5,13 @@ package repository_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	domaintrip "github.com/poiuyttq/tripgo/internal/domain/trip"
@@ -37,6 +39,7 @@ func TestCreateAndHistoryInsertRollbackTogether(t *testing.T) {
 	}
 
 	tripID := uuid.NewString()
+	successTripID := uuid.NewString()
 	now := time.Now().UTC()
 	trip := model.Trip{
 		ID:        tripID,
@@ -55,8 +58,10 @@ func TestCreateAndHistoryInsertRollbackTogether(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		if _, err := pool.Exec(cleanupCtx, "DELETE FROM trips WHERE id = $1", tripID); err != nil {
-			t.Errorf("cleanup trip %s: %v", tripID, err)
+		for _, id := range []string{tripID, successTripID} {
+			if _, err := pool.Exec(cleanupCtx, "DELETE FROM trips WHERE id = $1", id); err != nil {
+				t.Errorf("cleanup trip %s: %v", id, err)
+			}
 		}
 	})
 
@@ -64,18 +69,30 @@ func TestCreateAndHistoryInsertRollbackTogether(t *testing.T) {
 	historyRepository := repository.NewTripStatusHistoryRepository()
 	txManager := transaction.New(pool)
 
+	var historyInsertErr error
 	err = txManager.Do(ctx, func(ctx context.Context) error {
 		if err := tripRepository.Create(ctx, trip); err != nil {
-			return err
+			return fmt.Errorf("create trip before history insert: %w", err)
 		}
-		return historyRepository.Add(ctx, model.TripStatusHistory{
+		if _, err := tripRepository.GetByID(ctx, tripID); err != nil {
+			return fmt.Errorf("confirm trip exists before history insert: %w", err)
+		}
+		historyInsertErr = historyRepository.Add(ctx, model.TripStatusHistory{
 			TripID:    tripID,
 			ToStatus:  "invalid-status",
 			ChangedAt: now,
 		})
+		return historyInsertErr
 	})
 	if err == nil {
 		t.Fatal("expected history insert to fail its status constraint")
+	}
+	if historyInsertErr == nil || !errors.Is(err, historyInsertErr) {
+		t.Fatalf("transaction error = %v, want the trip status history insert error %v", err, historyInsertErr)
+	}
+	var postgresErr *pgconn.PgError
+	if !errors.As(err, &postgresErr) || postgresErr.Code != "23514" || postgresErr.ConstraintName != "trip_status_history_to_status_check" {
+		t.Fatalf("transaction error = %v, want trip_status_history_to_status_check violation", err)
 	}
 
 	if _, err := tripRepository.GetByID(ctx, tripID); !errors.Is(err, domaintrip.ErrTripNotFound) {
@@ -91,5 +108,33 @@ func TestCreateAndHistoryInsertRollbackTogether(t *testing.T) {
 	}
 	if tripCount != 0 || historyCount != 0 {
 		t.Fatalf("expected transaction rollback to leave no rows; trips=%d history=%d", tripCount, historyCount)
+	}
+
+	successTrip := trip
+	successTrip.ID = successTripID
+	successTrip.UserID = uuid.NewString()
+	successTrip.DriverID = uuid.NewString()
+	if err := txManager.Do(ctx, func(ctx context.Context) error {
+		if err := tripRepository.Create(ctx, successTrip); err != nil {
+			return fmt.Errorf("create trip: %w", err)
+		}
+		return historyRepository.Add(ctx, model.TripStatusHistory{
+			TripID:    successTripID,
+			ToStatus:  string(domaintrip.StatusActive),
+			ChangedAt: now,
+		})
+	}); err != nil {
+		t.Fatalf("create trip and status history: %v", err)
+	}
+
+	if _, err := tripRepository.GetByID(ctx, successTripID); err != nil {
+		t.Fatalf("committed trip was not found: %v", err)
+	}
+	var committedHistoryCount int64
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM trip_status_history WHERE trip_id = $1", successTripID).Scan(&committedHistoryCount); err != nil {
+		t.Fatalf("count committed history rows: %v", err)
+	}
+	if committedHistoryCount != 1 {
+		t.Fatalf("committed history rows = %d, want 1", committedHistoryCount)
 	}
 }

@@ -1,10 +1,10 @@
 package create_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,7 +79,7 @@ func TestCreateTripHandler(t *testing.T) {
 					t.Fatalf("Location = %q, want trip resource location", got)
 				}
 				var body api.Trip
-				if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				if err := json.NewDecoder(bytes.NewReader(response.Body.Bytes())).Decode(&body); err != nil {
 					t.Fatalf("decode response: %v", err)
 				}
 				if body.Id.String() != created.ID || body.Status != api.Active {
@@ -92,14 +92,18 @@ func TestCreateTripHandler(t *testing.T) {
 				t.Fatalf("Content-Type = %q, want application/problem+json", got)
 			}
 			var problem api.Problem
-			if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&problem); err != nil {
+			responseBody := response.Body.Bytes()
+			if err := json.NewDecoder(bytes.NewReader(responseBody)).Decode(&problem); err != nil {
 				t.Fatalf("decode problem response: %v", err)
 			}
 			if problem.Code != tt.wantCode {
 				t.Fatalf("problem code = %q, want %q", problem.Code, tt.wantCode)
 			}
-			if tt.useCaseErr != nil && strings.Contains(response.Body.String(), tt.useCaseErr.Error()) {
-				t.Fatalf("problem body exposes internal error: %s", response.Body.String())
+			if tt.wantStatus == http.StatusBadRequest && problem.Type != "https://tripgo.example/problems/invalid-request" {
+				t.Fatalf("problem type = %q, want invalid-request type URI", problem.Type)
+			}
+			if tt.useCaseErr != nil && strings.Contains(string(responseBody), tt.useCaseErr.Error()) {
+				t.Fatalf("problem body exposes internal error: %s", responseBody)
 			}
 		})
 	}

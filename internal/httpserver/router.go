@@ -11,23 +11,17 @@ import (
 
 type Instrumentation struct {
 	Recover func(http.Handler) http.Handler
-	Tracing func(method, route string, next http.Handler) http.Handler
-	Logging func(method, route string, next http.Handler) http.Handler
-	Metrics func(method, route string, next http.Handler) http.Handler
+	Tracing func(routeFor func(*http.Request) string, next http.Handler) http.Handler
+	Logging func(routeFor func(*http.Request) string, next http.Handler) http.Handler
+	Metrics func(routeFor func(*http.Request) string, next http.Handler) http.Handler
 }
 
 func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentation Instrumentation) http.Handler {
 	r := chi.NewRouter()
 	allowedMethods := make(map[string][]string)
-	register := func(method, route string, handler http.Handler) http.Handler {
-		handler = instrumentation.Metrics(method, route, handler)
-		handler = instrumentation.Logging(method, route, handler)
-		handler = instrumentation.Tracing(method, route, handler)
-		return handler
-	}
 	addRoute := func(method, route string, handler http.Handler) {
 		allowedMethods[route] = append(allowedMethods[route], method)
-		r.Method(method, route, register(method, route, handler))
+		r.Method(method, route, handler)
 	}
 
 	addRoute(http.MethodGet, "/health", http.HandlerFunc(servicehttp.HealthHandler))
@@ -37,7 +31,7 @@ func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentat
 	addRoute(http.MethodPost, "/api/v1/trips/{tripId}/finish", finishTrip)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		register(r.Method, "unmatched", http.NotFoundHandler()).ServeHTTP(w, r)
+		http.NotFoundHandler().ServeHTTP(w, r)
 	})
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		route := methodNotAllowedRoute(r.URL.Path, allowedMethods)
@@ -47,10 +41,20 @@ func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentat
 		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		})
-		register(r.Method, route, handler).ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 	})
 
-	return instrumentation.Recover(r)
+	routeFor := func(r *http.Request) string {
+		if route := methodNotAllowedRoute(r.URL.Path, allowedMethods); route != "method_not_allowed" {
+			return route
+		}
+		return "unmatched"
+	}
+	handler := instrumentation.Metrics(routeFor, r)
+	handler = instrumentation.Logging(routeFor, handler)
+	handler = instrumentation.Tracing(routeFor, handler)
+	handler = instrumentation.Recover(handler)
+	return handler
 }
 
 func methodNotAllowedRoute(path string, routes map[string][]string) string {

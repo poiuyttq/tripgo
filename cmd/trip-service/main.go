@@ -13,7 +13,6 @@ import (
 
 	"github.com/poiuyttq/tripgo/internal/config"
 	"github.com/poiuyttq/tripgo/internal/container"
-	"github.com/poiuyttq/tripgo/internal/infra/telemetry"
 )
 
 func main() {
@@ -33,29 +32,19 @@ func run() (runErr error) {
 		return err
 	}
 
-	telemetryProvider, err := telemetry.New(ctx, cfg, buildVersion())
+	app, err := container.New(ctx, cfg, buildVersion())
 	if err != nil {
-		return fmt.Errorf("initialize telemetry: %w", err)
+		return fmt.Errorf("initialize application: %w", err)
 	}
-	telemetryClosed := false
-	defer func() {
-		if !telemetryClosed {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-			defer cancel()
-			runErr = errors.Join(runErr, telemetryProvider.Shutdown(shutdownCtx))
-		}
-	}()
-	logger := telemetryProvider.Logger()
+	logger := app.Logger()
 	logger.InfoContext(ctx, "service starting", "address", cfg.HTTPAddr)
 
-	app, err := container.New(ctx, cfg, telemetryProvider)
-	if err != nil {
-		return err
-	}
 	appClosed := false
 	defer func() {
 		if !appClosed {
-			app.Close()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			runErr = errors.Join(runErr, app.Close(shutdownCtx))
 		}
 	}()
 
@@ -91,18 +80,16 @@ func run() (runErr error) {
 		logger.ErrorContext(shutdownCtx, "graceful shutdown timed out", "error", shutdownErr)
 		_ = server.Close()
 	}
-	app.Close()
+	appErr := app.Close(shutdownCtx)
 	appClosed = true
-	telemetryErr := telemetryProvider.Shutdown(shutdownCtx)
-	telemetryClosed = true
 	if serverErr != nil {
 		runErr = errors.Join(runErr, serverErr)
 	}
 	if shutdownErr != nil {
 		runErr = errors.Join(runErr, shutdownErr)
 	}
-	if telemetryErr != nil {
-		runErr = errors.Join(runErr, telemetryErr)
+	if appErr != nil {
+		runErr = errors.Join(runErr, appErr)
 	}
 	logger.InfoContext(context.Background(), "service stopped")
 	return runErr

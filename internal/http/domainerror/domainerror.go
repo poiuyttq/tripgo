@@ -6,6 +6,7 @@ import (
 
 	domaintrip "github.com/poiuyttq/tripgo/internal/domain/trip"
 	api "github.com/poiuyttq/tripgo/internal/generated"
+	"github.com/poiuyttq/tripgo/internal/http/problemtype"
 )
 
 func Problem(err error) (int32, api.Problem) {
@@ -39,7 +40,7 @@ func Problem(err error) (int32, api.Problem) {
 	}
 
 	return status, api.Problem{
-		Type:   "https://tripgo.example/problems/" + code,
+		Type:   problemtype.URI(code),
 		Title:  title,
 		Status: status,
 		Code:   code,

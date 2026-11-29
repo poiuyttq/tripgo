@@ -8,6 +8,8 @@ import (
 	"github.com/poiuyttq/tripgo/internal/httpserver"
 )
 
+const recoverLayer = "recover"
+
 type instrumentationCall struct {
 	layer  string
 	method string
@@ -51,16 +53,21 @@ func TestRouterInstrumentsMethodNotAllowedAndNotFound(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var calls []instrumentationCall
-			wrap := func(layer string) func(method, route string, next http.Handler) http.Handler {
-				return func(method, route string, next http.Handler) http.Handler {
+			wrap := func(layer string) func(func(*http.Request) string, http.Handler) http.Handler {
+				return func(routeFor func(*http.Request) string, next http.Handler) http.Handler {
 					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						calls = append(calls, instrumentationCall{layer: layer, method: method, route: route})
+						calls = append(calls, instrumentationCall{layer: layer, method: r.Method, route: routeFor(r)})
 						next.ServeHTTP(w, r)
 					})
 				}
 			}
 			instrumentation := httpserver.Instrumentation{
-				Recover: func(next http.Handler) http.Handler { return next },
+				Recover: func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						calls = append(calls, instrumentationCall{layer: recoverLayer, method: r.Method})
+						next.ServeHTTP(w, r)
+					})
+				},
 				Tracing: wrap("tracing"),
 				Logging: wrap("logging"),
 				Metrics: wrap("metrics"),
@@ -77,14 +84,60 @@ func TestRouterInstrumentsMethodNotAllowedAndNotFound(t *testing.T) {
 			if got := response.Header().Get("Allow"); got != tt.wantAllow {
 				t.Fatalf("Allow = %q, want %q", got, tt.wantAllow)
 			}
-			if len(calls) != 3 {
-				t.Fatalf("instrumentation calls = %d, want tracing, logging, metrics", len(calls))
+			if len(calls) != 4 {
+				t.Fatalf("instrumentation calls = %d, want recover, tracing, logging, metrics", len(calls))
 			}
-			for _, call := range calls {
+			wantLayers := []string{recoverLayer, "tracing", "logging", "metrics"}
+			for index, call := range calls {
+				if call.layer != wantLayers[index] {
+					t.Errorf("middleware[%d] = %q, want %q", index, call.layer, wantLayers[index])
+				}
+				if index == 0 {
+					continue
+				}
 				if call.method != tt.method || call.route != tt.wantRoute {
 					t.Errorf("%s labels = %s %s, want %s %s", call.layer, call.method, call.route, tt.method, tt.wantRoute)
 				}
 			}
 		})
+	}
+}
+
+func TestRouterMiddlewaresWrapMatchedRoute(t *testing.T) {
+	var calls []string
+	wrap := func(layer string) func(func(*http.Request) string, http.Handler) http.Handler {
+		return func(routeFor func(*http.Request) string, next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, layer+":"+routeFor(r))
+				next.ServeHTTP(w, r)
+			})
+		}
+	}
+	instrumentation := httpserver.Instrumentation{
+		Recover: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, recoverLayer)
+				next.ServeHTTP(w, r)
+			})
+		},
+		Tracing: wrap("tracing"),
+		Logging: wrap("logging"),
+		Metrics: wrap("metrics"),
+	}
+	ready := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		calls = append(calls, "router")
+	})
+	router := httpserver.NewRouter(ready, ready, ready, ready, instrumentation)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ready", nil))
+
+	want := []string{recoverLayer, "tracing:/ready", "logging:/ready", "metrics:/ready", "router"}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	for index := range want {
+		if calls[index] != want[index] {
+			t.Errorf("calls[%d] = %q, want %q", index, calls[index], want[index])
+		}
 	}
 }

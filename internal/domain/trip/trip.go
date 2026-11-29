@@ -1,6 +1,11 @@
 package trip
 
-import "time"
+import (
+	"math"
+	"time"
+
+	"github.com/google/uuid"
+)
 
 type Status string
 
@@ -14,7 +19,7 @@ type Coordinates struct {
 	Longitude float64
 }
 
-type Trip struct {
+type TripParams struct {
 	ID         string
 	UserID     string
 	DriverID   string
@@ -26,36 +31,81 @@ type Trip struct {
 	FinishedAt *time.Time
 }
 
-func (t Trip) Validate() error {
-	if t.ID == "" {
-		return &ValidationError{Field: "id", Reason: requiredFieldReason}
+type Trip struct {
+	id         string
+	userID     string
+	driverID   string
+	startPoint Coordinates
+	endPoint   Coordinates
+	price      int64
+	status     Status
+	startedAt  time.Time
+	finishedAt *time.Time
+}
+
+func NewTrip(params TripParams) (Trip, error) {
+	trip := Trip{
+		id:         params.ID,
+		userID:     params.UserID,
+		driverID:   params.DriverID,
+		startPoint: params.StartPoint,
+		endPoint:   params.EndPoint,
+		price:      params.Price,
+		status:     params.Status,
+		startedAt:  params.StartedAt,
 	}
-	if t.UserID == "" {
-		return &ValidationError{Field: "user_id", Reason: requiredFieldReason}
+	if params.FinishedAt != nil {
+		finishedAt := *params.FinishedAt
+		trip.finishedAt = &finishedAt
 	}
-	if t.DriverID == "" {
-		return &ValidationError{Field: "driver_id", Reason: requiredFieldReason}
+
+	if err := trip.validate(); err != nil {
+		return Trip{}, err
 	}
-	if t.StartedAt.IsZero() {
-		return &ValidationError{Field: "started_at", Reason: requiredFieldReason}
+	return trip, nil
+}
+
+func (t Trip) Status() Status {
+	return t.status
+}
+
+func (t Trip) FinishedAt() (time.Time, bool) {
+	if t.finishedAt == nil {
+		return time.Time{}, false
 	}
-	if t.Price < 0 {
-		return &ValidationError{Field: "price", Reason: "must be greater than or equal to 0"}
-	}
-	if err := validateCoordinates("start_point", t.StartPoint); err != nil {
+	return *t.finishedAt, true
+}
+
+func (t Trip) validate() error {
+	if err := validateUUID("id", t.id); err != nil {
 		return err
 	}
-	if err := validateCoordinates("end_point", t.EndPoint); err != nil {
+	if err := validateUUID("user_id", t.userID); err != nil {
+		return err
+	}
+	if err := validateUUID("driver_id", t.driverID); err != nil {
+		return err
+	}
+	if t.startedAt.IsZero() {
+		return &ValidationError{Field: "started_at", Reason: requiredFieldReason}
+	}
+	if t.price < 0 {
+		return &ValidationError{Field: "price", Reason: "must be greater than or equal to 0"}
+	}
+	if err := validateCoordinates("start_point", t.startPoint); err != nil {
+		return err
+	}
+	if err := validateCoordinates("end_point", t.endPoint); err != nil {
 		return err
 	}
 
-	switch t.Status {
+	switch t.status {
 	case StatusActive:
-		if t.FinishedAt != nil {
+		if t.finishedAt != nil {
 			return &ValidationError{Field: "finished_at", Reason: "must be absent for an active trip"}
 		}
 	case StatusCompleted:
-		if t.FinishedAt == nil {
+		if t.finishedAt == nil {
 			return &ValidationError{Field: "finished_at", Reason: "is required for a completed trip"}
 		}
 	default:
@@ -64,22 +114,41 @@ func (t Trip) Validate() error {
 	return nil
 }
 
+func validateUUID(field, value string) error {
+	if value == "" {
+		return &ValidationError{Field: field, Reason: requiredFieldReason}
+	}
+	id, err := uuid.Parse(value)
+	if err != nil {
+		return &ValidationError{Field: field, Reason: "must be a valid UUID"}
+	}
+	if id == uuid.Nil {
+		return &ValidationError{Field: field, Reason: "must not be the zero UUID"}
+	}
+	return nil
+}
+
 func validateCoordinates(field string, coordinates Coordinates) error {
-	if coordinates.Latitude < -90 || coordinates.Latitude > 90 {
+	if math.IsNaN(coordinates.Latitude) || math.IsInf(coordinates.Latitude, 0) || coordinates.Latitude < -90 || coordinates.Latitude > 90 {
 		return &ValidationError{Field: field + ".latitude", Reason: "must be between -90 and 90"}
 	}
-	if coordinates.Longitude < -180 || coordinates.Longitude > 180 {
+	if math.IsNaN(coordinates.Longitude) || math.IsInf(coordinates.Longitude, 0) || coordinates.Longitude < -180 || coordinates.Longitude > 180 {
 		return &ValidationError{Field: field + ".longitude", Reason: "must be between -180 and 180"}
 	}
 	return nil
 }
 
 func (t *Trip) Finish(at time.Time) error {
-	if t.Status != StatusActive {
+	switch t.status {
+	case StatusCompleted:
 		return ErrTripCompleted
+	case StatusActive:
+	default:
+		return ErrTripNotActive
 	}
 
-	t.Status = StatusCompleted
-	t.FinishedAt = &at
+	t.status = StatusCompleted
+	finishedAt := at
+	t.finishedAt = &finishedAt
 	return nil
 }

@@ -15,10 +15,10 @@ import (
 	"github.com/poiuyttq/tripgo/internal/requesttrace"
 )
 
-func Tracing(provider trace.TracerProvider, propagator propagation.TextMapPropagator, method, route string) func(http.Handler) http.Handler {
-	operation := fmt.Sprintf("%s %s", method, route)
+func Tracing(provider trace.TracerProvider, propagator propagation.TextMapPropagator, routeFor func(*http.Request) string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			route := routeFor(r)
 			span := trace.SpanFromContext(r.Context())
 			spanContext := span.SpanContext()
 			if spanContext.IsValid() {
@@ -26,12 +26,13 @@ func Tracing(provider trace.TracerProvider, propagator propagation.TextMapPropag
 			}
 			span.SetAttributes(attribute.String("http.route", route))
 			writer := newResponseWriter(w)
+			completed := false
 			defer func() {
-				if panicValue := recover(); panicValue != nil {
+				if !completed {
 					span.RecordError(errors.New("HTTP handler panicked"))
 					span.SetStatus(codes.Error, "HTTP handler panicked")
 					span.SetAttributes(attribute.String("error.type", "panic"))
-					panic(panicValue)
+					return
 				}
 				if writer.status >= http.StatusInternalServerError {
 					span.SetStatus(codes.Error, http.StatusText(writer.status))
@@ -39,11 +40,14 @@ func Tracing(provider trace.TracerProvider, propagator propagation.TextMapPropag
 				}
 			}()
 			next.ServeHTTP(writer, r)
-		}), operation,
+			completed = true
+		}), "HTTP request",
 			otelhttp.WithTracerProvider(provider),
 			otelhttp.WithMeterProvider(metricnoop.NewMeterProvider()),
 			otelhttp.WithPropagators(propagator),
-			otelhttp.WithSpanNameFormatter(func(string, *http.Request) string { return operation }),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+				return fmt.Sprintf("%s %s", r.Method, routeFor(r))
+			}),
 		)
 	}
 }

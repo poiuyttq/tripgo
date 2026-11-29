@@ -33,7 +33,7 @@ func TestFinishTrip(t *testing.T) {
 			name: "finishes active trip and writes matching history",
 			setup: func(t *testing.T, trips *MocktripRepository, history *MockhistoryRepository, tx *MocktxManager) {
 				tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
-				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(model.Trip{ID: tripID, Status: activeTripStatus}, nil)
+				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(validTrip(activeTripStatus), nil)
 				var finishedAt time.Time
 				trips.EXPECT().Finish(gomock.Any(), tripID, gomock.Any()).DoAndReturn(func(_ context.Context, _ string, at time.Time) error {
 					finishedAt = at
@@ -54,7 +54,7 @@ func TestFinishTrip(t *testing.T) {
 			name: "rejects already completed trip",
 			setup: func(_ *testing.T, trips *MocktripRepository, _ *MockhistoryRepository, tx *MocktxManager) {
 				tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
-				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(model.Trip{ID: tripID, Status: completedTripStatus}, nil)
+				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(validTrip(completedTripStatus), nil)
 			},
 			want: domaintrip.ErrTripCompleted,
 		},
@@ -70,7 +70,7 @@ func TestFinishTrip(t *testing.T) {
 			name: "wraps finish error",
 			setup: func(_ *testing.T, trips *MocktripRepository, _ *MockhistoryRepository, tx *MocktxManager) {
 				tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
-				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(model.Trip{ID: tripID, Status: activeTripStatus}, nil)
+				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(validTrip(activeTripStatus), nil)
 				trips.EXPECT().Finish(gomock.Any(), tripID, gomock.Any()).Return(updateErr)
 			},
 			want: updateErr,
@@ -79,7 +79,7 @@ func TestFinishTrip(t *testing.T) {
 			name: "wraps history error",
 			setup: func(_ *testing.T, trips *MocktripRepository, history *MockhistoryRepository, tx *MocktxManager) {
 				tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(runTransaction)
-				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(model.Trip{ID: tripID, Status: activeTripStatus}, nil)
+				trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(validTrip(activeTripStatus), nil)
 				trips.EXPECT().Finish(gomock.Any(), tripID, gomock.Any()).Return(nil)
 				history.EXPECT().Add(gomock.Any(), gomock.Any()).Return(historyErr)
 			},
@@ -109,4 +109,25 @@ func TestFinishTrip(t *testing.T) {
 
 func runTransaction(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
+}
+
+func validTrip(status string) model.Trip {
+	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
+	trip := model.Trip{
+		ID:        "11111111-1111-4111-8111-111111111111",
+		UserID:    "22222222-2222-4222-8222-222222222222",
+		DriverID:  "33333333-3333-4333-8333-333333333333",
+		StartLat:  59.9,
+		StartLng:  30.3,
+		EndLat:    59.8,
+		EndLng:    30.4,
+		Price:     1450,
+		Status:    status,
+		StartedAt: now,
+	}
+	if status == completedTripStatus {
+		finishedAt := now.Add(time.Minute)
+		trip.FinishedAt = &finishedAt
+	}
+	return trip
 }

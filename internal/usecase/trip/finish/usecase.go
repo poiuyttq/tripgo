@@ -27,13 +27,32 @@ func (u *UseCase) FinishTrip(ctx context.Context, tripID string) error {
 			return fmt.Errorf("get trip: %w", err)
 		}
 
-		entity := domaintrip.Trip{Status: domaintrip.Status(current.Status)}
+		entity, err := domaintrip.NewTrip(domaintrip.TripParams{
+			ID:       current.ID,
+			UserID:   current.UserID,
+			DriverID: current.DriverID,
+			StartPoint: domaintrip.Coordinates{
+				Latitude:  current.StartLat,
+				Longitude: current.StartLng,
+			},
+			EndPoint: domaintrip.Coordinates{
+				Latitude:  current.EndLat,
+				Longitude: current.EndLng,
+			},
+			Price:      current.Price,
+			Status:     domaintrip.Status(current.Status),
+			StartedAt:  current.StartedAt,
+			FinishedAt: current.FinishedAt,
+		})
+		if err != nil {
+			return err
+		}
 		finishedAt := time.Now().UTC()
 		if err := entity.Finish(finishedAt); err != nil {
 			return err
 		}
 
-		if err := u.trips.Finish(ctx, tripID, *entity.FinishedAt); err != nil {
+		if err := u.trips.Finish(ctx, tripID, finishedAt); err != nil {
 			return fmt.Errorf("finish trip: %w", err)
 		}
 
@@ -41,8 +60,8 @@ func (u *UseCase) FinishTrip(ctx context.Context, tripID string) error {
 		history := model.TripStatusHistory{
 			TripID:     current.ID,
 			FromStatus: &fromStatus,
-			ToStatus:   string(entity.Status),
-			ChangedAt:  *entity.FinishedAt,
+			ToStatus:   string(entity.Status()),
+			ChangedAt:  finishedAt,
 		}
 		if err := u.history.Add(ctx, history); err != nil {
 			return fmt.Errorf("write trip status history: %w", err)
