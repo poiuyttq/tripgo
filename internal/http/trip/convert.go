@@ -31,6 +31,22 @@ func ToAPI(trip model.Trip) api.Trip {
 		Status:         api.TripStatus(trip.Status),
 		StartedAt:      trip.StartedAt,
 		FinishedAt:     trip.FinishedAt,
-		LastPositionAt: nil,
+		LastPositionAt: trip.LastPositionAt,
+	}
+}
+
+func PositionToAPI(position model.TripPosition) api.TripPosition {
+	tripID, err := uuid.Parse(position.TripID)
+	if err != nil {
+		tripID = uuid.Nil
+	}
+	return api.TripPosition{
+		Id:     position.ID,
+		TripId: tripID,
+		Coordinates: api.Coordinates{
+			Latitude:  position.Latitude,
+			Longitude: position.Longitude,
+		},
+		RecordedAt: position.RecordedAt,
 	}
 }

@@ -69,7 +69,6 @@ func run() (runErr error) {
 	case <-ctx.Done():
 		// graceful shutdown
 	case serverErr = <-serverFailed:
-		logger.ErrorContext(ctx, "HTTP server failed", "error", serverErr)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
@@ -77,16 +76,15 @@ func run() (runErr error) {
 
 	shutdownErr := server.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
-		logger.ErrorContext(shutdownCtx, "graceful shutdown timed out", "error", shutdownErr)
 		_ = server.Close()
 	}
 	appErr := app.Close(shutdownCtx)
 	appClosed = true
 	if serverErr != nil {
-		runErr = errors.Join(runErr, serverErr)
+		runErr = errors.Join(runErr, fmt.Errorf("HTTP server failed: %w", serverErr))
 	}
 	if shutdownErr != nil {
-		runErr = errors.Join(runErr, shutdownErr)
+		runErr = errors.Join(runErr, fmt.Errorf("graceful shutdown timed out: %w", shutdownErr))
 	}
 	if appErr != nil {
 		runErr = errors.Join(runErr, appErr)

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -23,6 +24,13 @@ type Config struct {
 	DatabaseMaxConnLifetime time.Duration
 	DatabaseConnectTimeout  time.Duration
 	DatabaseQueryTimeout    time.Duration
+
+	PositionCheckInterval time.Duration
+	PositionStaleAfter    time.Duration
+	PositionWorkers       int
+	PositionQueueSize     int
+	PushHTTPURL           string
+	PushRequestTimeout    time.Duration
 }
 
 func Load() (Config, error) {
@@ -40,7 +48,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.ShutdownTimeout, err = duration("SHUTDOWN_TIMEOUT")
+	cfg.ShutdownTimeout, err = positiveDuration("SHUTDOWN_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
@@ -66,37 +74,70 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("DATABASE_MIN_CONNS must be between 0 and DATABASE_MAX_CONNS")
 	}
 
-	cfg.DatabaseMaxConnLifetime, err = duration("DATABASE_MAX_CONN_LIFETIME")
+	cfg.DatabaseMaxConnLifetime, err = positiveDuration("DATABASE_MAX_CONN_LIFETIME")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.DatabaseConnectTimeout, err = duration("DATABASE_CONNECT_TIMEOUT")
+	cfg.DatabaseConnectTimeout, err = positiveDuration("DATABASE_CONNECT_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.DatabaseQueryTimeout, err = duration("DATABASE_QUERY_TIMEOUT")
+	cfg.DatabaseQueryTimeout, err = positiveDuration("DATABASE_QUERY_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.ReadTimeout, err = duration("READ_TIMEOUT")
+	cfg.ReadTimeout, err = positiveDuration("READ_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.ReadHeaderTimeout, err = duration("READ_HEADER_TIMEOUT")
+	cfg.ReadHeaderTimeout, err = positiveDuration("READ_HEADER_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.WriteTimeout, err = duration("WRITE_TIMEOUT")
+	cfg.WriteTimeout, err = positiveDuration("WRITE_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
 
-	cfg.IdleTimeout, err = duration("IDLE_TIMEOUT")
+	cfg.IdleTimeout, err = positiveDuration("IDLE_TIMEOUT")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PositionCheckInterval, err = positiveDuration("POSITION_CHECK_INTERVAL")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PositionStaleAfter, err = positiveDuration("POSITION_STALE_AFTER")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PositionWorkers, err = positiveInt("POSITION_WORKERS")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PositionQueueSize, err = positiveInt("POSITION_QUEUE_SIZE")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.PushHTTPURL, err = required("PUSH_HTTP_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	if err := validateHTTPURL(cfg.PushHTTPURL); err != nil {
+		return Config{}, err
+	}
+
+	cfg.PushRequestTimeout, err = positiveDuration("PUSH_REQUEST_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
@@ -134,4 +175,41 @@ func duration(name string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s must be a duration like 10s, 5m: %w", name, err)
 	}
 	return d, nil
+}
+
+func positiveDuration(name string) (time.Duration, error) {
+	d, err := duration(name)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return d, nil
+}
+
+func positiveInt(name string) (int, error) {
+	v, err := required(name)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return n, nil
+}
+
+func validateHTTPURL(value string) error {
+	parsed, err := url.ParseRequestURI(value)
+	if err != nil {
+		return fmt.Errorf("PUSH_HTTP_URL must be an absolute HTTP URL: %w", err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("PUSH_HTTP_URL must be an absolute HTTP URL")
+	}
+	return nil
 }

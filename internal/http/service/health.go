@@ -18,9 +18,9 @@ func HealthHandler(w http.ResponseWriter, _ *http.Request) {
 	response.WriteJSON(w, http.StatusOK, api.HealthResponse{Status: api.Ok})
 }
 
-func ReadyHandler(checker readinessChecker) http.HandlerFunc {
+func ReadyHandler(checker readinessChecker, timeout time.Duration) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		if err := checker.Ping(ctx); err != nil {
 			requesttrace.SetError(r.Context(), err)
