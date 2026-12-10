@@ -12,12 +12,14 @@ const (
 	positionStaleAfter    = "POSITION_STALE_AFTER"
 	positionWorkers       = "POSITION_WORKERS"
 	positionQueueSize     = "POSITION_QUEUE_SIZE"
-	pushHTTPURL           = "PUSH_HTTP_URL"
+	pushGRPCAddr          = "PUSH_GRPC_ADDR"
 	pushRequestTimeout    = "PUSH_REQUEST_TIMEOUT"
+	brokerBrokers         = "BROKER_BROKERS"
+	brokerRequestTimeout  = "BROKER_REQUEST_TIMEOUT"
 	negativeDuration      = "-1s"
 )
 
-func TestLoadLab3Configuration(t *testing.T) {
+func TestLoadLab4Configuration(t *testing.T) {
 	setBaseEnvironment(t)
 
 	cfg, err := config.Load()
@@ -36,8 +38,20 @@ func TestLoadLab3Configuration(t *testing.T) {
 	if cfg.PositionQueueSize != 100 {
 		t.Errorf("PositionQueueSize = %d, want 100", cfg.PositionQueueSize)
 	}
-	if cfg.PushHTTPURL != "http://localhost:8090" {
-		t.Errorf("PushHTTPURL = %q, want http://localhost:8090", cfg.PushHTTPURL)
+	if cfg.GRPCAddr != ":9091" {
+		t.Errorf("GRPCAddr = %q, want :9091", cfg.GRPCAddr)
+	}
+	if cfg.PushGRPCAddr != "localhost:9095" {
+		t.Errorf("PushGRPCAddr = %q, want localhost:9095", cfg.PushGRPCAddr)
+	}
+	if len(cfg.BrokerBrokers) != 2 || cfg.BrokerBrokers[0] != "localhost:19092" || cfg.BrokerBrokers[1] != "localhost:19093" {
+		t.Errorf("BrokerBrokers = %v, want [localhost:19092 localhost:19093]", cfg.BrokerBrokers)
+	}
+	if cfg.BrokerRequestTimeout != 5*time.Second {
+		t.Errorf("BrokerRequestTimeout = %s, want 5s", cfg.BrokerRequestTimeout)
+	}
+	if cfg.TripEventsTopic != "trip.events.v1" || cfg.TripCommandsTopic != "trip.commands.v1" || cfg.TripCommandsDLQTopic != "trip.commands.v1.dlq" || cfg.ConsumerGroup != "trip-service" {
+		t.Errorf("unexpected Kafka configuration: %+v", cfg)
 	}
 	if cfg.PushRequestTimeout != time.Second {
 		t.Errorf("PushRequestTimeout = %s, want 1s", cfg.PushRequestTimeout)
@@ -54,9 +68,9 @@ func TestLoadRejectsInvalidLab3Configuration(t *testing.T) {
 		{name: "negative stale threshold", key: positionStaleAfter, value: negativeDuration},
 		{name: "non-positive worker count", key: positionWorkers, value: "0"},
 		{name: "invalid queue size", key: positionQueueSize, value: "many"},
-		{name: "invalid push URL scheme", key: pushHTTPURL, value: "ftp://localhost:8090"},
-		{name: "missing push URL host", key: pushHTTPURL, value: "http:///push"},
 		{name: "zero push timeout", key: pushRequestTimeout, value: "0s"},
+		{name: "empty broker address", key: brokerBrokers, value: "localhost:19092, "},
+		{name: "zero broker timeout", key: brokerRequestTimeout, value: "0s"},
 		{name: "zero shutdown timeout", key: "SHUTDOWN_TIMEOUT", value: "0s"},
 		{name: "negative database query timeout", key: "DATABASE_QUERY_TIMEOUT", value: negativeDuration},
 		{name: "zero database connect timeout", key: "DATABASE_CONNECT_TIMEOUT", value: "0s"},
@@ -84,8 +98,15 @@ func TestLoadRequiresLab3Configuration(t *testing.T) {
 		positionStaleAfter,
 		positionWorkers,
 		positionQueueSize,
-		pushHTTPURL,
+		pushGRPCAddr,
 		pushRequestTimeout,
+		"GRPC_ADDR",
+		brokerBrokers,
+		brokerRequestTimeout,
+		"TRIP_EVENTS_TOPIC",
+		"TRIP_COMMANDS_TOPIC",
+		"TRIP_COMMANDS_DLQ_TOPIC",
+		"CONSUMER_GROUP",
 	}
 
 	for _, key := range tests {
@@ -119,7 +140,14 @@ func setBaseEnvironment(t *testing.T) {
 		positionStaleAfter:           "60s",
 		positionWorkers:              "4",
 		positionQueueSize:            "100",
-		pushHTTPURL:                  "http://localhost:8090",
+		"GRPC_ADDR":                  ":9091",
+		pushGRPCAddr:                 "localhost:9095",
+		"BROKER_BROKERS":             "localhost:19092,localhost:19093",
+		"BROKER_REQUEST_TIMEOUT":     "5s",
+		"TRIP_EVENTS_TOPIC":          "trip.events.v1",
+		"TRIP_COMMANDS_TOPIC":        "trip.commands.v1",
+		"TRIP_COMMANDS_DLQ_TOPIC":    "trip.commands.v1.dlq",
+		"CONSUMER_GROUP":             "trip-service",
 		pushRequestTimeout:           "1s",
 	}
 	for key, value := range values {

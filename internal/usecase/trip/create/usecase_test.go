@@ -140,7 +140,7 @@ func testTrip() model.Trip {
 		EndLat:    59.8,
 		EndLng:    30.4,
 		Price:     1450,
-		Status:    "active",
+		Status:    activeTripStatus,
 		StartedAt: now,
 		CreatedAt: now,
 		UpdatedAt: now,

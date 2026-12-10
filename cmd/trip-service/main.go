@@ -11,6 +11,8 @@ import (
 	"runtime/debug"
 	"syscall"
 
+	"google.golang.org/grpc"
+
 	"github.com/poiuyttq/tripgo/internal/config"
 	"github.com/poiuyttq/tripgo/internal/container"
 )
@@ -37,7 +39,7 @@ func run() (runErr error) {
 		return fmt.Errorf("initialize application: %w", err)
 	}
 	logger := app.Logger()
-	logger.InfoContext(ctx, "service starting", "address", cfg.HTTPAddr)
+	logger.InfoContext(ctx, "service starting", "http_address", cfg.HTTPAddr, "grpc_address", cfg.GRPCAddr)
 
 	appClosed := false
 	defer func() {
@@ -57,9 +59,14 @@ func run() (runErr error) {
 		IdleTimeout:       cfg.IdleTimeout,
 	}
 
-	serverFailed := make(chan error, 1)
+	serverFailed := make(chan error, 2)
 	go func() {
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverFailed <- err
+		}
+	}()
+	go func() {
+		if err := app.GRPCServer().Serve(app.GRPCListener()); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			serverFailed <- err
 		}
 	}()
@@ -69,6 +76,8 @@ func run() (runErr error) {
 	case <-ctx.Done():
 		// graceful shutdown
 	case serverErr = <-serverFailed:
+	case consumerErr := <-app.CommandConsumerFailure():
+		serverErr = fmt.Errorf("command consumer failed: %w", consumerErr)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
@@ -76,7 +85,7 @@ func run() (runErr error) {
 
 	shutdownErr := server.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
-		_ = server.Close()
+		shutdownErr = errors.Join(shutdownErr, server.Close())
 	}
 	appErr := app.Close(shutdownCtx)
 	appClosed = true

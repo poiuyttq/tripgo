@@ -248,6 +248,9 @@ func TestStopTimeoutCancelsWorkersAndScannerExitsWhenRepositoryReturns(t *testin
 			t.Fatalf("%s did not exit after cancellation", name)
 		}
 	}
+	if err := worker.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop() after scanner and workers exited = %v, want nil", err)
+	}
 }
 
 func TestStartContextCancellationStopsScannerAndWorkers(t *testing.T) {

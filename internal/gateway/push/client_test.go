@@ -1,24 +1,27 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/poiuyttq/tripgo/internal/generated/push/v1"
 )
 
-func TestRequestPositionSendsContractPayload(t *testing.T) {
-	t.Parallel()
+func TestRequestPositionSendsContractAndTraceContext(t *testing.T) {
+	server := &pushServiceStub{response: &pushv1.SendPushResponse{MessageId: "accepted"}}
+	target, stopServer := startPushServer(t, server)
+	defer stopServer()
 
 	provider := sdktrace.NewTracerProvider()
 	t.Cleanup(func() {
@@ -26,125 +29,139 @@ func TestRequestPositionSendsContractPayload(t *testing.T) {
 	})
 	parentCtx, parentSpan := provider.Tracer("test").Start(context.Background(), "parent")
 	parentSpanContext := trace.SpanContextFromContext(parentCtx)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Helper()
-		if r.Method != http.MethodPost || r.URL.Path != requestPath {
-			t.Errorf("request = %s %s, want POST %s", r.Method, r.URL.Path, requestPath)
-		}
-		if got := r.Header.Get("Content-Type"); got != "application/json" {
-			t.Errorf("Content-Type = %q, want application/json", got)
-		}
-		propagated := trace.SpanContextFromContext(
-			propagation.TraceContext{}.Extract(context.Background(), propagation.HeaderCarrier(r.Header)),
-		)
-		if !propagated.IsValid() || propagated.TraceID() != parentSpanContext.TraceID() {
-			t.Errorf("traceparent = %q, want valid context for trace %s", r.Header.Get("traceparent"), parentSpanContext.TraceID())
-		}
-		var got request
-		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-			t.Errorf("decode request payload: %v", err)
-		}
-		if got.RequestID == "" || got.RecipientID != "driver-123" || got.Kind != "REQUEST_POSITION" || got.Data["trip_id"] != "trip-456" {
-			t.Errorf("request payload = %+v, want request ID, driver-123, REQUEST_POSITION, trip-456", got)
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer server.Close()
-
-	client, err := NewClient(server.URL, time.Second, provider.Tracer("client"))
+	observer := &rpcObserverStub{}
+	client, err := NewClient(target, time.Second, provider.Tracer("client"), observer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(client.Close)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
 
 	if err := client.RequestPosition(parentCtx, "driver-123", "trip-456"); err != nil {
 		t.Fatalf("RequestPosition() error = %v", err)
 	}
 	parentSpan.End()
+
+	if got := server.request.GetRequestId(); got == "" {
+		t.Error("request ID is empty")
+	}
+	if got := server.request.GetRecipientId(); got != "driver-123" {
+		t.Errorf("recipient ID = %q, want driver-123", got)
+	}
+	if got := server.request.GetKind(); got != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+		t.Errorf("kind = %v, want REQUEST_POSITION", got)
+	}
+	if got := server.request.GetData()["trip_id"]; got != "trip-456" {
+		t.Errorf("trip_id = %q, want trip-456", got)
+	}
+	if got := server.traceparent; got == "" || server.traceID != parentSpanContext.TraceID().String() {
+		t.Errorf("traceparent = %q, trace ID = %q, want parent trace ID %q", got, server.traceID, parentSpanContext.TraceID())
+	}
+	if observer.code != codes.OK.String() {
+		t.Errorf("recorded RPC status = %q, want %q", observer.code, codes.OK)
+	}
 }
 
-func TestRequestPositionRequiresAcceptedStatus(t *testing.T) {
-	t.Parallel()
-
-	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			t.Parallel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(status)
-			}))
-			defer server.Close()
-
-			client, err := NewClient(server.URL, time.Second, noop.NewTracerProvider().Tracer("test"))
+func TestRequestPositionPreservesDistinctGRPCErrors(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			server := &pushServiceStub{err: status.Error(code, "controlled failure")}
+			target, stopServer := startPushServer(t, server)
+			defer stopServer()
+			observer := &rpcObserverStub{}
+			client, err := NewClient(target, time.Second, sdktrace.NewTracerProvider().Tracer("test"), observer)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(client.Close)
+			t.Cleanup(func() { _ = client.Close() })
 
 			err = client.RequestPosition(context.Background(), "driver-123", "trip-456")
-			var statusErr *StatusError
-			if !errors.As(err, &statusErr) || statusErr.StatusCode != status {
-				t.Fatalf("RequestPosition() error = %v, want StatusError(%d)", err, status)
+			if status.Code(err) != code {
+				t.Fatalf("RequestPosition() status = %s, want %s (error: %v)", status.Code(err), code, err)
+			}
+			if observer.code != code.String() {
+				t.Errorf("recorded RPC status = %q, want %q", observer.code, code)
 			}
 		})
 	}
 }
 
-func TestRequestPositionClosesResponseBody(t *testing.T) {
-	t.Parallel()
-
-	body := &closeTracker{Reader: bytes.NewReader(nil)}
-	client, err := NewClient("http://push.test", time.Second, noop.NewTracerProvider().Tracer("test"))
+func TestRequestPositionAppliesTimeout(t *testing.T) {
+	server := &pushServiceStub{waitForContext: true}
+	target, stopServer := startPushServer(t, server)
+	defer stopServer()
+	observer := &rpcObserverStub{}
+	client, err := NewClient(target, 20*time.Millisecond, sdktrace.NewTracerProvider().Tracer("test"), observer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(client.Close)
-	client.client.Transport = roundTripper(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Header:     make(http.Header),
-			Body:       body,
-			Request:    r,
-		}, nil
-	})
+	t.Cleanup(func() { _ = client.Close() })
 
-	if err := client.RequestPosition(context.Background(), "driver-123", "trip-456"); err != nil {
-		t.Fatalf("RequestPosition() error = %v", err)
+	err = client.RequestPosition(context.Background(), "driver-123", "trip-456")
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("RequestPosition() status = %s, want deadline exceeded (error: %v)", status.Code(err), err)
 	}
-	if !body.closed {
-		t.Fatal("response body was not closed")
+	if observer.code != codes.DeadlineExceeded.String() {
+		t.Errorf("recorded RPC status = %q, want %q", observer.code, codes.DeadlineExceeded)
 	}
 }
 
-func TestRequestPositionReturnsTransportError(t *testing.T) {
-	t.Parallel()
+type pushServiceStub struct {
+	pushv1.UnimplementedPushServiceServer
+	request        *pushv1.SendPushRequest
+	traceparent    string
+	traceID        string
+	response       *pushv1.SendPushResponse
+	err            error
+	waitForContext bool
+}
 
-	transportErr := errors.New("connection failed")
-	client, err := NewClient("http://push.test", time.Second, noop.NewTracerProvider().Tracer("test"))
+func (s *pushServiceStub) SendPush(ctx context.Context, request *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	s.request = request
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	traceparent := incoming.Get("traceparent")
+	if len(traceparent) > 0 {
+		s.traceparent = traceparent[0]
+	}
+	traceContext := trace.SpanContextFromContext(
+		propagation.TraceContext{}.Extract(ctx, metadataCarrier{incoming}),
+	)
+	if traceContext.IsValid() {
+		s.traceID = traceContext.TraceID().String()
+	}
+	if s.waitForContext {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.response, s.err
+}
+
+type rpcObserverStub struct {
+	code string
+}
+
+func (o *rpcObserverStub) RPCClientFinished(_ context.Context, _, code string, _ time.Duration) {
+	o.code = code
+}
+
+func startPushServer(t *testing.T, service *pushServiceStub) (string, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listen: %v", err)
 	}
-	t.Cleanup(client.Close)
-	client.client.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
-		return nil, transportErr
-	})
-
-	if err := client.RequestPosition(context.Background(), "driver-123", "trip-456"); !errors.Is(err, transportErr) {
-		t.Fatalf("RequestPosition() error = %v, want wrapped transport error", err)
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, service)
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("serve gRPC: %v", err)
+		}
+	}()
+	return listener.Addr().String(), func() {
+		server.Stop()
+		_ = listener.Close()
 	}
-}
-
-type closeTracker struct {
-	io.Reader
-	closed bool
-}
-
-func (b *closeTracker) Close() error {
-	b.closed = true
-	return nil
-}
-
-type roundTripper func(*http.Request) (*http.Response, error)
-
-func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
 }

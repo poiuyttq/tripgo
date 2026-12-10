@@ -25,3 +25,7 @@ type txManager interface {
 type tripObserver interface {
 	TripCompleted(ctx context.Context, tripID string)
 }
+
+type tripEventPublisher interface {
+	PublishTripCompleted(ctx context.Context, trip model.Trip) error
+}

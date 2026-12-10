@@ -46,9 +46,15 @@ type Telemetry struct {
 	staleChecks             metric.Int64Counter
 	positionRequests        metric.Int64Counter
 	positionRequestDuration metric.Float64Histogram
+	rpcServerDuration       metric.Float64Histogram
+	rpcClientDuration       metric.Float64Histogram
+	messagePublishDuration  metric.Float64Histogram
+	eventsPublished         metric.Int64Counter
+	commandsConsumed        metric.Int64Counter
 	queueSizeValue          atomic.Int64
 	workersActiveValue      atomic.Int64
 	activeTripsValue        atomic.Int64
+	consumerLagValue        atomic.Int64
 }
 
 func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, error) {
@@ -187,6 +193,46 @@ func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, er
 	if err != nil {
 		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create position request duration metric: %w", err))
 	}
+	rpcServerDuration, err := meter.Float64Histogram(
+		"rpc.server.duration",
+		metric.WithDescription("Duration of incoming gRPC calls"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create gRPC server duration metric: %w", err))
+	}
+	rpcClientDuration, err := meter.Float64Histogram(
+		"rpc.client.duration",
+		metric.WithDescription("Duration of outgoing gRPC calls"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create gRPC client duration metric: %w", err))
+	}
+	messagePublishDuration, err := meter.Float64Histogram(
+		"messaging.publish.duration",
+		metric.WithDescription("Duration of Kafka message publishes"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create messaging publish duration metric: %w", err))
+	}
+	eventsPublished, err := meter.Int64Counter("tripgo.events.published", metric.WithDescription("Published trip events"), metric.WithUnit("{event}"))
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create published events metric: %w", err))
+	}
+	commandsConsumed, err := meter.Int64Counter("tripgo.commands.consumed", metric.WithDescription("Consumed trip commands"), metric.WithUnit("{command}"))
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create consumed commands metric: %w", err))
+	}
+	consumerLag, err := meter.Int64ObservableGauge(
+		"tripgo.consumer.lag",
+		metric.WithDescription("Number of messages remaining in the command topic"),
+		metric.WithUnit("{message}"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create consumer lag metric: %w", err))
+	}
 
 	instrumentation := &Telemetry{
 		logger:                  logger,
@@ -202,13 +248,19 @@ func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, er
 		staleChecks:             staleChecks,
 		positionRequests:        positionRequests,
 		positionRequestDuration: positionRequestDuration,
+		rpcServerDuration:       rpcServerDuration,
+		rpcClientDuration:       rpcClientDuration,
+		messagePublishDuration:  messagePublishDuration,
+		eventsPublished:         eventsPublished,
+		commandsConsumed:        commandsConsumed,
 	}
 	_, err = meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
 		observer.ObserveInt64(queueSize, instrumentation.queueSizeValue.Load())
 		observer.ObserveInt64(workersActive, instrumentation.workersActiveValue.Load())
 		observer.ObserveInt64(activeTrips, instrumentation.activeTripsValue.Load())
+		observer.ObserveInt64(consumerLag, instrumentation.consumerLagValue.Load())
 		return nil
-	}, queueSize, workersActive, activeTrips)
+	}, queueSize, workersActive, activeTrips, consumerLag)
 	if err != nil {
 		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("register position metrics callback: %w", err))
 	}
@@ -291,6 +343,41 @@ func (t *Telemetry) PositionRequest(ctx context.Context, result string, duration
 	if result != "dropped" {
 		t.positionRequestDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attribute.String("result", result)))
 	}
+}
+
+func (t *Telemetry) RPCServerFinished(ctx context.Context, method, statusCode string, duration time.Duration) {
+	t.rpcServerDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(
+		attribute.String("rpc.method", method),
+		attribute.String("rpc.grpc.status_code", statusCode),
+	))
+}
+
+func (t *Telemetry) RPCClientFinished(ctx context.Context, method, statusCode string, duration time.Duration) {
+	t.rpcClientDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(
+		attribute.String("rpc.method", method),
+		attribute.String("rpc.grpc.status_code", statusCode),
+	))
+}
+
+func (t *Telemetry) MessagePublishFinished(ctx context.Context, destination string, duration time.Duration) {
+	t.messagePublishDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(
+		attribute.String("messaging.destination.name", destination),
+	))
+}
+
+func (t *Telemetry) EventPublished(ctx context.Context, eventType, result string) {
+	t.eventsPublished.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("event_type", eventType),
+		attribute.String("result", result),
+	))
+}
+
+func (t *Telemetry) CommandConsumed(ctx context.Context, result string) {
+	t.commandsConsumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+}
+
+func (t *Telemetry) SetConsumerLag(lag int64) {
+	t.consumerLagValue.Store(lag)
 }
 
 func samplerFromEnvironment() (sdktrace.Sampler, error) {
