@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/poiuyttq/tripgo/internal/http/response"
 	servicehttp "github.com/poiuyttq/tripgo/internal/http/service"
 )
 
@@ -16,7 +17,7 @@ type Instrumentation struct {
 	Metrics func(routeFor func(*http.Request) string, next http.Handler) http.Handler
 }
 
-func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentation Instrumentation) http.Handler {
+func NewRouter(ready, createTrip, getTrip, finishTrip, createPosition, listPositions http.Handler, instrumentation Instrumentation) http.Handler {
 	r := chi.NewRouter()
 	allowedMethods := make(map[string][]string)
 	addRoute := func(method, route string, handler http.Handler) {
@@ -29,19 +30,18 @@ func NewRouter(ready, createTrip, getTrip, finishTrip http.Handler, instrumentat
 	addRoute(http.MethodPost, "/api/v1/trips", createTrip)
 	addRoute(http.MethodGet, "/api/v1/trips/{tripId}", getTrip)
 	addRoute(http.MethodPost, "/api/v1/trips/{tripId}/finish", finishTrip)
+	addRoute(http.MethodPost, "/api/v1/trips/{tripId}/positions", createPosition)
+	addRoute(http.MethodGet, "/api/v1/trips/{tripId}/positions", listPositions)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFoundHandler().ServeHTTP(w, r)
+		response.WriteHTTPProblem(w, http.StatusNotFound, "not_found", "Not Found", "The requested resource was not found", r.URL.Path)
 	})
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		route := methodNotAllowedRoute(r.URL.Path, allowedMethods)
 		for _, method := range allowedMethods[route] {
 			w.Header().Add("Allow", method)
 		}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		})
-		handler.ServeHTTP(w, r)
+		response.WriteHTTPProblem(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method Not Allowed", "The HTTP method is not supported for this resource", r.URL.Path)
 	})
 
 	routeFor := func(r *http.Request) string {

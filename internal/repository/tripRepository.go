@@ -38,6 +38,13 @@ func (r *TripRepository) queryRow(ctx context.Context, query string, args ...any
 	return r.pool.QueryRow(ctx, query, args...)
 }
 
+func (r *TripRepository) query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	if tx := transaction.TxFromContext(ctx); tx != nil {
+		return tx.Query(ctx, query, args...)
+	}
+	return r.pool.Query(ctx, query, args...)
+}
+
 func (r *TripRepository) Create(ctx context.Context, trip model.Trip) error {
 	queryBuilder := squirrel.StatementBuilder.PlaceholderFormat(squirrel.Dollar)
 	query, args, err := queryBuilder.
@@ -54,6 +61,7 @@ func (r *TripRepository) Create(ctx context.Context, trip model.Trip) error {
 			"status",
 			"started_at",
 			"finished_at",
+			"last_position_at",
 			"created_at",
 			"updated_at",
 		).
@@ -69,6 +77,7 @@ func (r *TripRepository) Create(ctx context.Context, trip model.Trip) error {
 			trip.Status,
 			trip.StartedAt,
 			trip.FinishedAt,
+			trip.LastPositionAt,
 			trip.CreatedAt,
 			trip.UpdatedAt,
 		).
@@ -123,6 +132,7 @@ func (r *TripRepository) getByID(ctx context.Context, id string, forUpdate bool)
 			"status",
 			"started_at",
 			"finished_at",
+			"last_position_at",
 			"created_at",
 			"updated_at",
 		).
@@ -148,6 +158,7 @@ func (r *TripRepository) getByID(ctx context.Context, id string, forUpdate bool)
 		&trip.Status,
 		&trip.StartedAt,
 		&trip.FinishedAt,
+		&trip.LastPositionAt,
 		&trip.CreatedAt,
 		&trip.UpdatedAt,
 	)
@@ -177,6 +188,7 @@ func (r *TripRepository) GetActiveByDriverID(ctx context.Context, driverID strin
 			"status",
 			"started_at",
 			"finished_at",
+			"last_position_at",
 			"created_at",
 			"updated_at",
 		).
@@ -201,6 +213,7 @@ func (r *TripRepository) GetActiveByDriverID(ctx context.Context, driverID strin
 		&trip.Status,
 		&trip.StartedAt,
 		&trip.FinishedAt,
+		&trip.LastPositionAt,
 		&trip.CreatedAt,
 		&trip.UpdatedAt,
 	)
@@ -212,6 +225,14 @@ func (r *TripRepository) GetActiveByDriverID(ctx context.Context, driverID strin
 	}
 
 	return trip, true, nil
+}
+
+func (r *TripRepository) CountActiveTrips(ctx context.Context) (int64, error) {
+	var count int64
+	if err := r.queryRow(ctx, "SELECT count(*) FROM trips WHERE status = 'active'").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count active trips: %w", err)
+	}
+	return count, nil
 }
 
 func (r *TripRepository) Finish(ctx context.Context, tripID string, finishedAt time.Time) error {

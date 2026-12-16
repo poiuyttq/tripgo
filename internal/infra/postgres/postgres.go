@@ -21,6 +21,7 @@ func NewPool(ctx context.Context, cfg config.Config, tracer pgx.QueryTracer) (*p
 	poolCfg.MaxConnLifetime = cfg.DatabaseMaxConnLifetime
 	poolCfg.ConnConfig.ConnectTimeout = cfg.DatabaseConnectTimeout
 	poolCfg.ConnConfig.Tracer = tracer
+	poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = cfg.DatabaseQueryTimeout.String()
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

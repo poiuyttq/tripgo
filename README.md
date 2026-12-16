@@ -1,6 +1,6 @@
 # TripGo
 
-Сервис поездок для лабораторной работы по Go и PostgreSQL. Сервис хранит поездки, запрещает две активные поездки на одного водителя, умеет создавать, получать и завершать поездку, а также отдаёт health/ready статусы.
+Сервис поездок для лабораторной работы по Go и PostgreSQL. Сервис хранит поездки и координаты, запрещает две активные поездки на одного водителя, умеет создавать, получать и завершать поездки, отдаёт историю маршрута и health/ready статусы.
 
 ## Быстрый запуск
 
@@ -68,9 +68,18 @@ DATABASE_MIN_CONNS=2
 DATABASE_MAX_CONN_LIFETIME=30m
 DATABASE_CONNECT_TIMEOUT=5s
 DATABASE_QUERY_TIMEOUT=3s
+
+POSITION_CHECK_INTERVAL=30s
+POSITION_STALE_AFTER=60s
+POSITION_WORKERS=4
+POSITION_QUEUE_SIZE=100
+PUSH_HTTP_URL=http://localhost:8090
+PUSH_REQUEST_TIMEOUT=1s
 ```
 
 Приложение валидирует обязательные переменные при старте и падает с понятной ошибкой, если их нет.
+
+Сканер проверяет устаревшие активные поездки с заданным интервалом. Для запросов координат используется ограниченная очередь и фиксированное число workers; при переполнении очередь не блокирует сканер, а пропущенная поездка проверяется на следующем тике. `PUSH_REQUEST_TIMEOUT` ограничивает один вызов Push Service.
 
 ## API
 
@@ -81,6 +90,8 @@ DATABASE_QUERY_TIMEOUT=3s
 - `POST /api/v1/trips` — создать поездку
 - `GET /api/v1/trips/{tripId}` — получить поездку
 - `POST /api/v1/trips/{tripId}/finish` — завершить поездку
+- `POST /api/v1/trips/{tripId}/positions` — сохранить координату активной поездки
+- `GET /api/v1/trips/{tripId}/positions` — получить координаты маршрута в порядке `recorded_at`, затем `id`
 
 Ошибки возвращаются в формате `application/problem+json` с кодами:
 
@@ -98,11 +109,14 @@ DATABASE_QUERY_TIMEOUT=3s
 - `internal/container` — единственное место создания пула, репозиториев, менеджера транзакций, usecase и HTTP-обработчиков
 - `internal/config` — чтение env и проверка обязательных параметров
 - `internal/domain/trip` — статусы, переход состояния поездки и доменные ошибки
+- `internal/domain/position` — проверка координат, UUID поездки и времени записи
 - `internal/model` — структуры данных, передаваемые между слоями и адаптерами
-- `internal/usecase/trip/{create,get,finish}` — сценарии приложения; интерфейсы зависимостей объявлены в `contract.go` соответствующего usecase
-- `internal/repository` — PostgreSQL-реализации доступа к поездкам и истории статусов
+- `internal/usecase/trip/{create,get,finish,positions}` — сценарии приложения; интерфейсы зависимостей объявлены в `contract.go` соответствующего usecase
+- `internal/repository` — PostgreSQL-реализации доступа к поездкам, позициям и истории статусов
+- `internal/worker/positions` — периодическое сканирование и ограниченный worker pool запросов координат
+- `internal/gateway/push` — HTTP-клиент Push Service
 - `internal/infra/postgres` — пул PostgreSQL и контекстный менеджер транзакций
-- `internal/http/trip/{create,get,finish}` — HTTP-адаптеры по одному пакету на операцию; их интерфейсы находятся рядом в `contract.go`
+- `internal/http/trip/{create,get,finish,positions}` — HTTP-адаптеры по одному пакету на операцию; их интерфейсы находятся рядом в `contract.go`
 - `internal/http/domainerror` и `internal/http/response` — преобразование доменных ошибок и запись HTTP-ответов
 - `internal/httpserver` — только регистрация маршрутов
 - `internal/generated` — типы и серверный контракт, сгенерированные из OpenAPI
@@ -115,7 +129,7 @@ DATABASE_QUERY_TIMEOUT=3s
 
 Сервис экспортирует HTTP- и PostgreSQL-трейсы и метрики через OTLP/HTTP в Collector. Входящий запрос получает span вида `POST /api/v1/trips`; SQL-инструментирование подключено к pgx pool и не записывает SQL или параметры запросов. Логи — JSON `slog` в stdout; middleware добавляет `service`, `trace_id` и `span_id`, а также method, route template, статус и длительность.
 
-Настройки OTel берутся из стандартных `OTEL_*` переменных в `.env`, созданном `tripgoctl`. После запуска отправь запрос на создание поездки и найди его в Jaeger; метрики `http.server.request.duration`, `db.client.operation.duration` и `tripgo.trips.created` доступны в Grafana через Prometheus datasource. Для локальной проверки exporter настраивается `OTEL_EXPORTER_OTLP_ENDPOINT` и `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
+Настройки OTel берутся из стандартных `OTEL_*` переменных в `.env`, созданном `tripgoctl`. После запуска отправь запрос на создание поездки и найди его в Jaeger; метрики `http.server.request.duration`, `db.client.operation.duration`, `tripgo.trips.created`, `tripgo.trips.completed` и `tripgo.trips.active` доступны в Grafana через Prometheus datasource. Для ЛР3 также экспортируются `tripgo.positions.saved`, `tripgo.stale_checks`, `tripgo.position_requests.queue.size`, `tripgo.position_requests.workers.active`, `tripgo.position_requests` и `tripgo.position_requests.duration`. Worker span связан ссылкой со span сканирования, а вызов Push Service имеет отдельный client span и передаёт W3C TraceContext через HTTP-заголовки. Для локальной проверки exporter настраивается `OTEL_EXPORTER_OTLP_ENDPOINT` и `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
 
 ## Решения
 
@@ -152,6 +166,22 @@ CREATE UNIQUE INDEX trips_one_active_per_driver_idx ON trips (driver_id) WHERE s
 - `INSERT` в `trip_status_history`
 
 Если вторая вставка падает, транзакция откатывается целиком, и в `trips` не остаётся “висящей” записи.
+
+### 4. Сохранение маршрута
+
+`POST /api/v1/trips/{tripId}/positions` принимает координаты и `recorded_at`. Валидация выполняется на границе HTTP и в домене; запись точки и обновление `trips.last_position_at` происходят в одной транзакции. `last_position_at` обновляется только вперёд, поэтому запоздавшая координата не делает поездку искусственно свежее. Для маршрута используется стабильная сортировка по `recorded_at ASC, id ASC`.
+
+### 5. Поиск устаревших поездок и Push Service
+
+Поток обработки:
+
+```text
+PostgreSQL → scanner/ticker → bounded FIFO queue → fixed worker pool → Push Service
+```
+
+Сканер выбирает только активные поездки, для которых давно не было координаты; если координат ещё нет, порог сравнивается с `started_at`. В памяти есть набор queued/in-flight поездок для дедупликации. Новая координата удаляет поездку из этого набора; если её задача уже физически лежит в channel, worker пропустит её перед HTTP-вызовом. Ошибка Push или переполнение очереди не останавливают пул; для Push выполняется одна попытка без retry и rate limit (эти возможности относятся к следующим лабораторным).
+
+Для ускорения выборки добавлены два частичных покрывающих индекса: по `started_at, id` для активных поездок без координат и по `last_position_at, id` для активных поездок с координатами. Запрос разделяет эти случаи на `UNION ALL`, сохраняя сравнение времени и сортировку в SQL; так PostgreSQL может оценивать диапазоны по статистике обычных timestamp-колонок и использовать подходящий индекс без принудительного отключения seq scan. Интеграционный тест анализирует 10 000 строк и проверяет `EXPLAIN (ANALYZE, BUFFERS)` при настройках планировщика по умолчанию.
 
 ## Проверка работы
 
@@ -193,6 +223,21 @@ curl -sS -X POST http://localhost:8080/api/v1/trips/<trip_id>/finish -i
 
 После завершения повторный `finish` должен вернуть `409 trip_completed`.
 
+### Запись и получение координат
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/trips/<trip_id>/positions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "coordinates":{"latitude":59.9398,"longitude":30.3146},
+    "recorded_at":"2026-11-29T12:00:00Z"
+  }'
+
+curl -i http://localhost:8080/api/v1/trips/<trip_id>/positions
+```
+
+Для успешной записи ожидается `201 Created`; GET возвращает точки по времени записи и ID.
+
 ### Конкурентное создание
 
 ```bash
@@ -219,7 +264,8 @@ kill -TERM $(lsof -ti :8080 | head -n 1)
 Ожидание:
 - сервер перестаёт принимать новые запросы;
 - активный запрос успевает завершиться;
-- после `SHUTDOWN_TIMEOUT` сервис корректно завершает работу.
+- сканер останавливается и завершается, затем очередь закрывается и workers дренируют оставшиеся задачи;
+- Push-клиент, PostgreSQL и telemetry закрываются в пределах `SHUTDOWN_TIMEOUT`.
 
 ## Примечание
 

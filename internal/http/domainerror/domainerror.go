@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	domainposition "github.com/poiuyttq/tripgo/internal/domain/position"
 	domaintrip "github.com/poiuyttq/tripgo/internal/domain/trip"
 	api "github.com/poiuyttq/tripgo/internal/generated"
 	"github.com/poiuyttq/tripgo/internal/http/problemtype"
@@ -15,13 +16,18 @@ func Problem(err error) (int32, api.Problem) {
 	title := "Internal Server Error"
 	detail := "Internal server error"
 	var validationErr *domaintrip.ValidationError
+	var positionValidationErr *domainposition.ValidationError
 
 	switch {
-	case errors.As(err, &validationErr):
+	case errors.As(err, &validationErr), errors.As(err, &positionValidationErr):
 		status = int32(http.StatusBadRequest)
 		code = "invalid_request"
 		title = "Invalid request"
-		detail = validationErr.Error()
+		if validationErr != nil {
+			detail = validationErr.Error()
+		} else {
+			detail = positionValidationErr.Error()
+		}
 	case errors.Is(err, domaintrip.ErrDriverBusy):
 		status = int32(http.StatusConflict)
 		code = "driver_busy"

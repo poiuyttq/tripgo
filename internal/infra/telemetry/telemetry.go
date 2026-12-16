@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -32,15 +33,22 @@ const (
 )
 
 type Telemetry struct {
-	logger          *slog.Logger
-	traceProvider   *sdktrace.TracerProvider
-	metricProvider  *sdkmetric.MeterProvider
-	propagator      propagation.TextMapPropagator
-	requestDuration metric.Float64Histogram
-	activeRequests  metric.Int64UpDownCounter
-	dbDuration      metric.Float64Histogram
-	tripsCreated    metric.Int64Counter
-	tripsCompleted  metric.Int64Counter
+	logger                  *slog.Logger
+	traceProvider           *sdktrace.TracerProvider
+	metricProvider          *sdkmetric.MeterProvider
+	propagator              propagation.TextMapPropagator
+	requestDuration         metric.Float64Histogram
+	activeRequests          metric.Int64UpDownCounter
+	dbDuration              metric.Float64Histogram
+	tripsCreated            metric.Int64Counter
+	tripsCompleted          metric.Int64Counter
+	positionsSaved          metric.Int64Counter
+	staleChecks             metric.Int64Counter
+	positionRequests        metric.Int64Counter
+	positionRequestDuration metric.Float64Histogram
+	queueSizeValue          atomic.Int64
+	workersActiveValue      atomic.Int64
+	activeTripsValue        atomic.Int64
 }
 
 func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, error) {
@@ -78,7 +86,7 @@ func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, er
 	if err != nil {
 		return nil, err
 	}
-	traceExporter, err := otlptracehttp.New(ctx, otlptracehttp.WithTimeout(2*time.Second))
+	traceExporter, err := otlptracehttp.New(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("create OTLP trace exporter: %w", err)
 	}
@@ -88,7 +96,7 @@ func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, er
 		sdktrace.WithBatcher(traceExporter, sdktrace.WithBatchTimeout(time.Second)),
 	)
 
-	metricExporter, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithTimeout(2*time.Second))
+	metricExporter, err := otlpmetrichttp.New(ctx)
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -134,18 +142,77 @@ func New(ctx context.Context, cfg config.Config, version string) (*Telemetry, er
 	if err != nil {
 		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create trips completed metric: %w", err))
 	}
+	activeTrips, err := meter.Int64ObservableGauge("tripgo.trips.active", metric.WithDescription("Number of active trips"), metric.WithUnit("{trip}"))
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create active trips metric: %w", err))
+	}
+	positionsSaved, err := meter.Int64Counter("tripgo.positions.saved", metric.WithDescription("Number of saved trip positions"), metric.WithUnit("{position}"))
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create saved positions metric: %w", err))
+	}
+	staleChecks, err := meter.Int64Counter("tripgo.stale_checks", metric.WithDescription("Outcomes of stale trip scan checks"), metric.WithUnit("{trip}"))
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create stale checks metric: %w", err))
+	}
+	queueSize, err := meter.Int64ObservableGauge(
+		"tripgo.position_requests.queue.size",
+		metric.WithDescription("Number of position requests waiting in the queue"),
+		metric.WithUnit("{request}"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create position request queue size metric: %w", err))
+	}
+	workersActive, err := meter.Int64ObservableGauge(
+		"tripgo.position_requests.workers.active",
+		metric.WithDescription("Number of position request workers currently active"),
+		metric.WithUnit("{worker}"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create active position workers metric: %w", err))
+	}
+	positionRequests, err := meter.Int64Counter(
+		"tripgo.position_requests",
+		metric.WithDescription("Outcomes of requests to the Push Service"),
+		metric.WithUnit("{request}"),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create position requests metric: %w", err))
+	}
+	positionRequestDuration, err := meter.Float64Histogram(
+		"tripgo.position_requests.duration",
+		metric.WithDescription("Duration of requests to the Push Service"),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5),
+	)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("create position request duration metric: %w", err))
+	}
 
-	return &Telemetry{
-		logger:          logger,
-		traceProvider:   traceProvider,
-		metricProvider:  metricProvider,
-		propagator:      propagation.TraceContext{},
-		requestDuration: requestDuration,
-		activeRequests:  activeRequests,
-		dbDuration:      dbDuration,
-		tripsCreated:    tripsCreated,
-		tripsCompleted:  tripsCompleted,
-	}, nil
+	instrumentation := &Telemetry{
+		logger:                  logger,
+		traceProvider:           traceProvider,
+		metricProvider:          metricProvider,
+		propagator:              propagation.TraceContext{},
+		requestDuration:         requestDuration,
+		activeRequests:          activeRequests,
+		dbDuration:              dbDuration,
+		tripsCreated:            tripsCreated,
+		tripsCompleted:          tripsCompleted,
+		positionsSaved:          positionsSaved,
+		staleChecks:             staleChecks,
+		positionRequests:        positionRequests,
+		positionRequestDuration: positionRequestDuration,
+	}
+	_, err = meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		observer.ObserveInt64(queueSize, instrumentation.queueSizeValue.Load())
+		observer.ObserveInt64(workersActive, instrumentation.workersActiveValue.Load())
+		observer.ObserveInt64(activeTrips, instrumentation.activeTripsValue.Load())
+		return nil
+	}, queueSize, workersActive, activeTrips)
+	if err != nil {
+		return nil, shutdownOnSetupError(ctx, metricProvider, traceProvider, fmt.Errorf("register position metrics callback: %w", err))
+	}
+	return instrumentation, nil
 }
 
 func shutdownOnSetupError(ctx context.Context, metrics *sdkmetric.MeterProvider, traces *sdktrace.TracerProvider, setupErr error) error {
@@ -189,12 +256,41 @@ func (t *Telemetry) RequestFinished(ctx context.Context, method, route string, s
 
 func (t *Telemetry) TripCreated(ctx context.Context, tripID string) {
 	t.tripsCreated.Add(ctx, 1)
+	t.activeTripsValue.Add(1)
 	t.logger.InfoContext(ctx, "trip created", "trip_id", tripID)
 }
 
 func (t *Telemetry) TripCompleted(ctx context.Context, tripID string) {
 	t.tripsCompleted.Add(ctx, 1)
+	t.activeTripsValue.Add(-1)
 	t.logger.InfoContext(ctx, "trip completed", "trip_id", tripID)
+}
+
+func (t *Telemetry) SetActiveTripsCount(count int64) {
+	t.activeTripsValue.Store(count)
+}
+
+func (t *Telemetry) PositionSaved(ctx context.Context) {
+	t.positionsSaved.Add(ctx, 1)
+}
+
+func (t *Telemetry) StaleCheck(ctx context.Context, result string) {
+	t.staleChecks.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+}
+
+func (t *Telemetry) PositionQueueChanged(_ context.Context, delta int) {
+	t.queueSizeValue.Add(int64(delta))
+}
+
+func (t *Telemetry) PositionWorkersChanged(_ context.Context, delta int) {
+	t.workersActiveValue.Add(int64(delta))
+}
+
+func (t *Telemetry) PositionRequest(ctx context.Context, result string, duration time.Duration) {
+	t.positionRequests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+	if result != "dropped" {
+		t.positionRequestDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attribute.String("result", result)))
+	}
 }
 
 func samplerFromEnvironment() (sdktrace.Sampler, error) {

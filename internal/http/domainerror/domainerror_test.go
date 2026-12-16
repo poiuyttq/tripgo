@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	domainposition "github.com/poiuyttq/tripgo/internal/domain/position"
 	domaintrip "github.com/poiuyttq/tripgo/internal/domain/trip"
 )
 
@@ -23,6 +24,13 @@ func TestProblem(t *testing.T) {
 		{
 			name:    "validation error",
 			err:     &domaintrip.ValidationError{Field: "price", Reason: "must be non-negative"},
+			status:  http.StatusBadRequest,
+			code:    "invalid_request",
+			typeURI: "https://tripgo.example/problems/invalid-request",
+		},
+		{
+			name:    "position validation error",
+			err:     &domainposition.ValidationError{Field: "coordinates.latitude", Reason: "must be between -90 and 90"},
 			status:  http.StatusBadRequest,
 			code:    "invalid_request",
 			typeURI: "https://tripgo.example/problems/invalid-request",

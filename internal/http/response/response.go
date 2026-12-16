@@ -17,8 +17,12 @@ func WriteDomainError(ctx context.Context, w http.ResponseWriter, err error, ins
 }
 
 func WriteInvalidRequest(w http.ResponseWriter, detail, instance string) {
-	problem := domainProblem(int32(http.StatusBadRequest), "invalid_request", "Invalid request", detail, instance)
-	WriteProblem(w, http.StatusBadRequest, problem)
+	WriteHTTPProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request", detail, instance)
+}
+
+func WriteHTTPProblem(w http.ResponseWriter, status int32, code, title, detail, instance string) {
+	problem := domainProblem(status, code, title, detail, instance)
+	WriteProblem(w, int(status), problem)
 }
 
 func WriteProblem(w http.ResponseWriter, status int, problem any) {
