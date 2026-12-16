@@ -1,128 +1,120 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/poiuyttq/tripgo/internal/generated/push/v1"
 )
 
-const requestPath = "/api/v1/push"
+const requestPositionMethod = pushv1.PushService_SendPush_FullMethodName
+
+type rpcObserver interface {
+	RPCClientFinished(ctx context.Context, method, statusCode string, duration time.Duration)
+}
 
 type Client struct {
-	endpoint string
-	client   *http.Client
-	tracer   trace.Tracer
+	connection *grpc.ClientConn
+	client     pushv1.PushServiceClient
+	timeout    time.Duration
+	tracer     trace.Tracer
+	observer   rpcObserver
 }
 
-type request struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data"`
-}
-
-type StatusError struct {
-	StatusCode int
-}
-
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("Push Service returned HTTP %d", e.StatusCode)
-}
-
-func NewClient(baseURL string, timeout time.Duration, tracer trace.Tracer) (*Client, error) {
-	parsed, err := url.ParseRequestURI(baseURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse Push Service URL: %w", err)
-	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, errors.New("push service URL must be an absolute HTTP URL")
+func NewClient(target string, timeout time.Duration, tracer trace.Tracer, observer rpcObserver) (*Client, error) {
+	if target == "" {
+		return nil, errors.New("push service gRPC target is required")
 	}
 	if timeout <= 0 {
 		return nil, errors.New("push service timeout must be positive")
 	}
-	if tracer == nil {
-		return nil, errors.New("push service tracer is required")
+	if tracer == nil || observer == nil {
+		return nil, errors.New("push service tracer and observer are required")
+	}
+	connection, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("create Push Service gRPC client: %w", err)
 	}
 
 	return &Client{
-		endpoint: strings.TrimRight(baseURL, "/") + requestPath,
-		client:   &http.Client{Timeout: timeout},
-		tracer:   tracer,
+		connection: connection,
+		client:     pushv1.NewPushServiceClient(connection),
+		timeout:    timeout,
+		tracer:     tracer,
+		observer:   observer,
 	}, nil
 }
 
-func (c *Client) RequestPosition(ctx context.Context, driverID, tripID string) (err error) {
-	ctx, span := c.tracer.Start(ctx, "POST /api/v1/push", trace.WithSpanKind(trace.SpanKindClient))
-	defer span.End()
+func (c *Client) RequestPosition(ctx context.Context, driverID, tripID string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
-	payload := request{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID,
-		Kind:        "REQUEST_POSITION",
+	ctx, span := c.tracer.Start(ctx, requestPositionMethod, trace.WithSpanKind(trace.SpanKindClient))
+	defer span.End()
+	metadataValues, _ := metadata.FromOutgoingContext(ctx)
+	metadataValues = metadataValues.Copy()
+	propagation.TraceContext{}.Inject(ctx, metadataCarrier{metadataValues})
+	ctx = metadata.NewOutgoingContext(ctx, metadataValues)
+
+	request := &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID,
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID},
 	}
-	body, err := json.Marshal(payload)
+	startedAt := time.Now()
+	_, err := c.client.SendPush(ctx, request)
+	duration := time.Since(startedAt)
+	code := status.Code(err)
+	c.observer.RPCClientFinished(ctx, requestPositionMethod, code.String(), duration)
 	if err != nil {
-		err = fmt.Errorf("encode Push Service request: %w", err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "encode request")
-		return err
-	}
-
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		err = fmt.Errorf("create Push Service request: %w", err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "create request")
-		return err
-	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(httpRequest.Header))
-
-	response, err := c.client.Do(httpRequest)
-	if err != nil {
-		err = fmt.Errorf("call Push Service: %w", err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "transport error")
-		return err
-	}
-	span.SetAttributes(attribute.Int("http.response.status_code", response.StatusCode))
-	_, readErr := io.Copy(io.Discard, response.Body)
-	closeErr := response.Body.Close()
-	if readErr != nil {
-		err = fmt.Errorf("read Push Service response: %w", readErr)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "read response")
-		return err
-	}
-	if closeErr != nil {
-		err = fmt.Errorf("close Push Service response: %w", closeErr)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "close response")
-		return err
-	}
-	if response.StatusCode != http.StatusAccepted {
-		err = &StatusError{StatusCode: response.StatusCode}
-		span.RecordError(err)
-		span.SetStatus(codes.Error, http.StatusText(response.StatusCode))
-		return err
+		return fmt.Errorf("send position request through Push Service gRPC: %w", err)
 	}
 	return nil
 }
 
-func (c *Client) Close() {
-	c.client.CloseIdleConnections()
+func (c *Client) Close() error {
+	if err := c.connection.Close(); err != nil {
+		return fmt.Errorf("close Push Service gRPC connection: %w", err)
+	}
+	return nil
 }
+
+type metadataCarrier struct {
+	metadata.MD
+}
+
+func (c metadataCarrier) Get(key string) string {
+	values := c.MD.Get(key)
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
+func (c metadataCarrier) Set(key, value string) {
+	c.MD.Set(key, value)
+}
+
+func (c metadataCarrier) Keys() []string {
+	keys := make([]string, 0, len(c.MD))
+	for key := range c.MD {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+var _ interface {
+	RequestPosition(context.Context, string, string) error
+	Close() error
+} = (*Client)(nil)

@@ -10,6 +10,7 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/status"
 
 	"github.com/poiuyttq/tripgo/internal/model"
 )
@@ -144,23 +145,38 @@ func (w *Worker) Stop(ctx context.Context) error {
 	}
 
 	w.stopOnce.Do(w.scanCancel)
-	select {
-	case <-w.scanDone:
-	case <-ctx.Done():
+	if !waitForShutdown(ctx, w.scanDone) {
 		w.poolCancel()
 		return fmt.Errorf("stop position scanner: %w", ctx.Err())
 	}
 
 	w.closeOnce.Do(func() { close(w.queue) })
-	select {
-	case <-w.workersDone:
-		w.poolCancel()
-		w.logger.InfoContext(ctx, "position scanner stopped")
-		w.logger.InfoContext(ctx, "position worker pool stopped")
-		return nil
-	case <-ctx.Done():
+	if !waitForShutdown(ctx, w.workersDone) {
 		w.poolCancel()
 		return fmt.Errorf("drain position worker pool: %w", ctx.Err())
+	}
+	w.poolCancel()
+	w.logger.InfoContext(ctx, "position scanner stopped")
+	w.logger.InfoContext(ctx, "position worker pool stopped")
+	return nil
+}
+
+func waitForShutdown(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
 	}
 }
 
@@ -292,7 +308,7 @@ func (w *Worker) process(ctx context.Context, item task) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "Push Service request failed")
 		w.observer.PositionRequest(workCtx, "error", duration)
-		w.logger.WarnContext(workCtx, "Push Service position request failed", "trip_id", item.tripID, "error", err)
+		w.logger.WarnContext(workCtx, "Push Service position request failed", "trip_id", item.tripID, "grpc_code", status.Code(err).String(), "error", err)
 		return
 	}
 	w.observer.PositionRequest(workCtx, "success", duration)

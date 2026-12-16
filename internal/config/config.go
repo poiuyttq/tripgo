@@ -2,9 +2,9 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,8 +29,15 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int
 	PositionQueueSize     int
-	PushHTTPURL           string
 	PushRequestTimeout    time.Duration
+	GRPCAddr              string
+	PushGRPCAddr          string
+	BrokerBrokers         []string
+	BrokerRequestTimeout  time.Duration
+	TripEventsTopic       string
+	TripCommandsTopic     string
+	TripCommandsDLQTopic  string
+	ConsumerGroup         string
 }
 
 func Load() (Config, error) {
@@ -129,11 +136,39 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.PushHTTPURL, err = required("PUSH_HTTP_URL")
+	cfg.GRPCAddr, err = required("GRPC_ADDR")
 	if err != nil {
 		return Config{}, err
 	}
-	if err := validateHTTPURL(cfg.PushHTTPURL); err != nil {
+
+	cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.BrokerBrokers, err = requiredList("BROKER_BROKERS")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.BrokerRequestTimeout, err = positiveDuration("BROKER_REQUEST_TIMEOUT")
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.TripEventsTopic, err = required("TRIP_EVENTS_TOPIC")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.TripCommandsTopic, err = required("TRIP_COMMANDS_TOPIC")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.TripCommandsDLQTopic, err = required("TRIP_COMMANDS_DLQ_TOPIC")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ConsumerGroup, err = required("CONSUMER_GROUP")
+	if err != nil {
 		return Config{}, err
 	}
 
@@ -151,6 +186,21 @@ func required(name string) (string, error) {
 		return "", fmt.Errorf("%s is required", name)
 	}
 	return v, nil
+}
+
+func requiredList(name string) ([]string, error) {
+	value, err := required(name)
+	if err != nil {
+		return nil, err
+	}
+	items := strings.Split(value, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+		if items[i] == "" {
+			return nil, fmt.Errorf("%s must contain non-empty comma-separated values", name)
+		}
+	}
+	return items, nil
 }
 
 func int32Env(name string) (int32, error) {
@@ -201,15 +251,4 @@ func positiveInt(name string) (int, error) {
 		return 0, fmt.Errorf("%s must be positive", name)
 	}
 	return n, nil
-}
-
-func validateHTTPURL(value string) error {
-	parsed, err := url.ParseRequestURI(value)
-	if err != nil {
-		return fmt.Errorf("PUSH_HTTP_URL must be an absolute HTTP URL: %w", err)
-	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("PUSH_HTTP_URL must be an absolute HTTP URL")
-	}
-	return nil
 }

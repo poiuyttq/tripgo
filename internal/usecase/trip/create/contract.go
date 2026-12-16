@@ -24,3 +24,8 @@ type txManager interface {
 type tripObserver interface {
 	TripCreated(ctx context.Context, tripID string)
 }
+
+type processedCommandRepository interface {
+	Exists(ctx context.Context, commandID string) (bool, error)
+	MarkProcessed(ctx context.Context, commandID, tripID string) (bool, error)
+}

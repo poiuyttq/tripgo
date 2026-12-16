@@ -182,3 +182,57 @@ func (mr *MocktripObserverMockRecorder) TripCreated(ctx, tripID any) *gomock.Cal
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TripCreated", reflect.TypeOf((*MocktripObserver)(nil).TripCreated), ctx, tripID)
 }
+
+// MockprocessedCommandRepository is a mock of processedCommandRepository interface.
+type MockprocessedCommandRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockprocessedCommandRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockprocessedCommandRepositoryMockRecorder is the mock recorder for MockprocessedCommandRepository.
+type MockprocessedCommandRepositoryMockRecorder struct {
+	mock *MockprocessedCommandRepository
+}
+
+// NewMockprocessedCommandRepository creates a new mock instance.
+func NewMockprocessedCommandRepository(ctrl *gomock.Controller) *MockprocessedCommandRepository {
+	mock := &MockprocessedCommandRepository{ctrl: ctrl}
+	mock.recorder = &MockprocessedCommandRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockprocessedCommandRepository) EXPECT() *MockprocessedCommandRepositoryMockRecorder {
+	return m.recorder
+}
+
+// Exists mocks base method.
+func (m *MockprocessedCommandRepository) Exists(ctx context.Context, commandID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Exists", ctx, commandID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Exists indicates an expected call of Exists.
+func (mr *MockprocessedCommandRepositoryMockRecorder) Exists(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Exists", reflect.TypeOf((*MockprocessedCommandRepository)(nil).Exists), ctx, commandID)
+}
+
+// MarkProcessed mocks base method.
+func (m *MockprocessedCommandRepository) MarkProcessed(ctx context.Context, commandID, tripID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkProcessed", ctx, commandID, tripID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MarkProcessed indicates an expected call of MarkProcessed.
+func (mr *MockprocessedCommandRepositoryMockRecorder) MarkProcessed(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkProcessed", reflect.TypeOf((*MockprocessedCommandRepository)(nil).MarkProcessed), ctx, commandID, tripID)
+}

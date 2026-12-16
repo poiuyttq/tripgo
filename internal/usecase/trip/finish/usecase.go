@@ -10,17 +10,25 @@ import (
 )
 
 type UseCase struct {
-	trips    tripRepository
-	history  historyRepository
-	tx       txManager
-	observer tripObserver
+	trips     tripRepository
+	history   historyRepository
+	tx        txManager
+	observer  tripObserver
+	publisher tripEventPublisher
 }
 
 func New(trips tripRepository, history historyRepository, tx txManager, observer tripObserver) *UseCase {
 	return &UseCase{trips: trips, history: history, tx: tx, observer: observer}
 }
 
+func NewWithPublisher(trips tripRepository, history historyRepository, tx txManager, observer tripObserver, publisher tripEventPublisher) *UseCase {
+	useCase := New(trips, history, tx, observer)
+	useCase.publisher = publisher
+	return useCase
+}
+
 func (u *UseCase) FinishTrip(ctx context.Context, tripID string) error {
+	var finishedTrip model.Trip
 	err := u.tx.Do(ctx, func(ctx context.Context) error {
 		current, err := u.trips.GetByIDForUpdate(ctx, tripID)
 		if err != nil {
@@ -66,10 +74,16 @@ func (u *UseCase) FinishTrip(ctx context.Context, tripID string) error {
 		if err := u.history.Add(ctx, history); err != nil {
 			return fmt.Errorf("write trip status history: %w", err)
 		}
+		finishedTrip = current
+		finishedTrip.Status = string(entity.Status())
+		finishedTrip.FinishedAt = &finishedAt
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	if u.publisher != nil {
+		_ = u.publisher.PublishTripCompleted(ctx, finishedTrip)
 	}
 	u.observer.TripCompleted(ctx, tripID)
 	return nil

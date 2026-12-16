@@ -10,25 +10,21 @@
 tripgoctl environment start
 ```
 
-2. Скопировать пример переменных окружения и при необходимости поправить значения:
+`tripgoctl environment start` создаёт `.env` с адресами текущего окружения. Не заменяйте этот файл копией `.env.example`: значения localhost из примера могут не совпасть с адресами сервисов, выданными `tripgoctl`. `make` загружает `.env.example` как набор значений по умолчанию, затем применяет `.env` поверх него, поэтому сгенерированные адреса сохраняются, а недостающие параметры получают безопасные значения. При запуске без `tripgoctl` укажите в `.env` адреса доступных зависимостей.
 
-```bash
-cp .env.example .env
-```
-
-3. Накатить миграции:
+2. Накатить миграции:
 
 ```bash
 make migrate
 ```
 
-4. Запустить сервис:
+3. Запустить сервис:
 
 ```bash
 make run
 ```
 
-По умолчанию сервер слушает `:8080`.
+По умолчанию HTTP-сервер слушает `:8080`, а gRPC-сервер — `:9091`. Kafka-брокер используется для событий и команд поездок.
 
 ## Команды
 
@@ -36,10 +32,10 @@ make run
 make migrate      # apply goose migrations
 make migrate_down # rollback migrations
 make run          # start service locally
-make generate     # generate OpenAPI code
+make generate     # generate OpenAPI, protobuf, and gomock code
 make lint         # run golangci-lint via go tool
 make test         # unit tests with race detector and coverage summary
-make test-integration # PostgreSQL repository integration tests
+make test-integration # PostgreSQL and Kafka integration tests
 ```
 
 `make test-integration` uses the PostgreSQL URL from `.env` and applies migrations first. Start the work environment with `tripgoctl environment start` before running it.
@@ -73,11 +69,19 @@ POSITION_CHECK_INTERVAL=30s
 POSITION_STALE_AFTER=60s
 POSITION_WORKERS=4
 POSITION_QUEUE_SIZE=100
-PUSH_HTTP_URL=http://localhost:8090
 PUSH_REQUEST_TIMEOUT=1s
+
+GRPC_ADDR=:9091
+PUSH_GRPC_ADDR=localhost:9095
+BROKER_BROKERS=localhost:19092
+BROKER_REQUEST_TIMEOUT=5s
+TRIP_EVENTS_TOPIC=trip.events.v1
+TRIP_COMMANDS_TOPIC=trip.commands.v1
+TRIP_COMMANDS_DLQ_TOPIC=trip.commands.v1.dlq
+CONSUMER_GROUP=trip-service
 ```
 
-Приложение валидирует обязательные переменные при старте и падает с понятной ошибкой, если их нет.
+`PUSH_GRPC_ADDR` используется вместо HTTP-клиента Push Service. Приложение также поднимает gRPC API и подключает Kafka producer/consumer. Все перечисленные обязательные переменные валидируются при старте; при ошибке сервис завершается с понятным сообщением.
 
 Сканер проверяет устаревшие активные поездки с заданным интервалом. Для запросов координат используется ограниченная очередь и фиксированное число workers; при переполнении очередь не блокирует сканер, а пропущенная поездка проверяется на следующем тике. `PUSH_REQUEST_TIMEOUT` ограничивает один вызов Push Service.
 
@@ -101,6 +105,21 @@ PUSH_REQUEST_TIMEOUT=1s
 - `trip_completed` — 409
 - `internal_error` — 500
 
+Также доступен gRPC-сервис `tripgo.trip.v1.TripService` на `GRPC_ADDR`:
+
+- `CreateTrip`, `GetTrip`, `FinishTrip`
+- `AddPosition`, `ListPositions`
+
+Контракт находится в `contracts/proto/trip/v1/trip_service.proto`. Ошибки usecase преобразуются в gRPC status codes: валидация — `InvalidArgument`, отсутствующая поездка — `NotFound`, завершённая поездка — `FailedPrecondition`, занятый водитель — `AlreadyExists`; внутренние ошибки возвращаются без деталей реализации.
+
+| Ошибка | gRPC status |
+|---|---|
+| Ошибка валидации поездки или координат | `INVALID_ARGUMENT` |
+| Поездка не найдена | `NOT_FOUND` |
+| Поездка уже завершена | `FAILED_PRECONDITION` |
+| У водителя уже есть активная поездка | `ALREADY_EXISTS` |
+| Внутренняя ошибка | `INTERNAL` |
+
 ## Архитектура
 
 Зависимости направлены внутрь: HTTP-адаптеры и PostgreSQL-репозиторий зависят от usecase/model/domain, usecase — от model/domain и собственных интерфейсов, домен зависит только от стандартной библиотеки Go.
@@ -114,12 +133,15 @@ PUSH_REQUEST_TIMEOUT=1s
 - `internal/usecase/trip/{create,get,finish,positions}` — сценарии приложения; интерфейсы зависимостей объявлены в `contract.go` соответствующего usecase
 - `internal/repository` — PostgreSQL-реализации доступа к поездкам, позициям и истории статусов
 - `internal/worker/positions` — периодическое сканирование и ограниченный worker pool запросов координат
-- `internal/gateway/push` — HTTP-клиент Push Service
+- `internal/gateway/push` — gRPC-клиент Push Service
 - `internal/infra/postgres` — пул PostgreSQL и контекстный менеджер транзакций
+- `internal/infra/kafka` — Kafka producer и настройки reader/writer
+- `internal/consumer/tripcommands` — обработка команд из Kafka и отправка ошибочных сообщений в DLQ
+- `internal/grpc/trip` — gRPC-адаптер TripService, interceptors, health и reflection
 - `internal/http/trip/{create,get,finish,positions}` — HTTP-адаптеры по одному пакету на операцию; их интерфейсы находятся рядом в `contract.go`
 - `internal/http/domainerror` и `internal/http/response` — преобразование доменных ошибок и запись HTTP-ответов
 - `internal/httpserver` — только регистрация маршрутов
-- `internal/generated` — типы и серверный контракт, сгенерированные из OpenAPI
+- `internal/generated` — типы и серверный контракт, сгенерированные из OpenAPI и protobuf
 
 `main` не создаёт репозитории и не знает конкретных реализаций usecase: он получает собранное приложение через `container.New` и управляет жизненным циклом сервера. Интерфейсы объявлены у потребителей: usecase формулирует нужные ему репозитории и транзакционный менеджер, HTTP-адаптеры — необходимые операции usecase.
 
@@ -127,9 +149,17 @@ PUSH_REQUEST_TIMEOUT=1s
 
 ## Observability
 
-Сервис экспортирует HTTP- и PostgreSQL-трейсы и метрики через OTLP/HTTP в Collector. Входящий запрос получает span вида `POST /api/v1/trips`; SQL-инструментирование подключено к pgx pool и не записывает SQL или параметры запросов. Логи — JSON `slog` в stdout; middleware добавляет `service`, `trace_id` и `span_id`, а также method, route template, статус и длительность.
+Сервис экспортирует HTTP-, gRPC-, PostgreSQL- и Kafka-трейсы и метрики через OTLP/HTTP в Collector. Входящий запрос получает span вида `POST /api/v1/trips` или gRPC span с полным именем RPC; SQL-инструментирование подключено к pgx pool и не записывает SQL или параметры запросов. W3C TraceContext передаётся между сервисами и в Kafka headers. Логи — JSON `slog` в stdout; middleware добавляет `service`, `trace_id` и `span_id`, а также method, route template, статус и длительность.
 
-Настройки OTel берутся из стандартных `OTEL_*` переменных в `.env`, созданном `tripgoctl`. После запуска отправь запрос на создание поездки и найди его в Jaeger; метрики `http.server.request.duration`, `db.client.operation.duration`, `tripgo.trips.created`, `tripgo.trips.completed` и `tripgo.trips.active` доступны в Grafana через Prometheus datasource. Для ЛР3 также экспортируются `tripgo.positions.saved`, `tripgo.stale_checks`, `tripgo.position_requests.queue.size`, `tripgo.position_requests.workers.active`, `tripgo.position_requests` и `tripgo.position_requests.duration`. Worker span связан ссылкой со span сканирования, а вызов Push Service имеет отдельный client span и передаёт W3C TraceContext через HTTP-заголовки. Для локальной проверки exporter настраивается `OTEL_EXPORTER_OTLP_ENDPOINT` и `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
+Настройки OTel берутся из стандартных `OTEL_*` переменных в `.env`, созданном `tripgoctl`. После запуска отправь запрос на создание поездки и найди его в Jaeger; метрики `http.server.request.duration`, `db.client.operation.duration`, `tripgo.trips.created`, `tripgo.trips.completed` и `tripgo.trips.active` доступны в Grafana через Prometheus datasource. Для ЛР3 также экспортируются `tripgo.positions.saved`, `tripgo.stale_checks`, `tripgo.position_requests.queue.size`, `tripgo.position_requests.workers.active`, `tripgo.position_requests` и `tripgo.position_requests.duration`. Для ЛР4 добавлены `rpc.server.duration`, `rpc.client.duration`, `messaging.publish.duration`, `tripgo.events.published`, `tripgo.commands.consumed` и `tripgo.consumer.lag`. Worker span связан ссылкой со span сканирования, вызов Push Service имеет отдельный gRPC client span, а Kafka producer/consumer передают W3C TraceContext в headers. Для локальной проверки exporter настраивается `OTEL_EXPORTER_OTLP_ENDPOINT` и `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
+
+## События и команды Kafka
+
+После успешной транзакции завершения поездки сервис публикует событие `trip.completed` в `TRIP_EVENTS_TOPIC`. Kafka key — ID поездки; headers включают `event_type`, `event_id`, `content-type` и TraceContext. Тело — JSON с `event_id`, `event_type`, ID поездки, пользователя и водителя, ценой, временем начала/завершения и `occurred_at`.
+
+Публикация выполняется после commit и ограничена `BROKER_REQUEST_TIMEOUT`. Ошибка брокера логируется и измеряется, но не отменяет уже успешно завершённое завершение поездки. В обязательной реализации нет transactional outbox: при недоступности брокера событие может быть потеряно.
+
+Consumer читает JSON-команды создания поездки из `TRIP_COMMANDS_TOPIC` с группой `CONSUMER_GROUP`. Kafka key команды — `driver_id`, header — `content-type: application/json`. Сообщение содержит `command_id`, `user_id`, `driver_id`, `start_point` и `end_point` (у каждой точки — `latitude` и `longitude`), `price` и `issued_at`; все поля обязательны, неизвестные поля игнорируются для совместимости версий. Создание поездки и запись `command_id` в таблицу `processed_commands` выполняются в одной транзакции, поэтому повторная доставка не создаёт дубликат. Успешные и повторные команды подтверждаются offset commit. Ошибочная команда публикуется в `TRIP_COMMANDS_DLQ_TOPIC` без изменения key/body, с заголовками `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset` и `dlq.occurred_at`; исходный offset подтверждается после успешной публикации в DLQ. Если отправить сообщение в DLQ или подтвердить offset не удалось, consumer не подтверждает сообщение, закрывает текущие Kafka-ресурсы и после `BROKER_REQUEST_TIMEOUT` пытается пересоздать их. Ошибки создания ресурсов логируются как временная деградация; consumer повторяет попытку через `BROKER_REQUEST_TIMEOUT`, пока приложение не будет остановлено или Kafka снова не станет доступна. Kafka повторно доставит неподтверждённое сообщение; обработка команды, завершившаяся ошибкой, сразу направляется в DLQ без прикладных повторов.
 
 ## Решения
 
